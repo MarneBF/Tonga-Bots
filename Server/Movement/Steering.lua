@@ -683,14 +683,19 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath,
         end
     end
     -- Swimming: not along the path (it runs on the canal bed) but to the nearest land to climb out on, vaulting at the
-    -- ledge (Water.lua). During boundsReturn, ignore swim exits that lie outside the combat area.
+    -- ledge (Water.lua). During boundsReturn, cancel any active crossing and ignore swim exits outside the combat area.
+    if boundsReturn and state.water.crossing then
+        Water.CancelCrossing(state.water)
+    end
     local exit = not windowMode and Water.Steer(bot, state.water, feet, goal, deltaTime) or nil
     if exit and boundsReturn and bot.player and Game:IsOutsideCombatArea(exit, bot.player.teamId) then
         exit = nil
     end
     if exit then
         goalX, goalZ = exit.x, exit.z
-        state.detourTimer = 0
+        if state.water.exit then
+            state.detourTimer = 0
+        end
     end
     local backtracking = false
     local allowBacktrack = not boundsReturn or state.backtrackWater == true
@@ -772,9 +777,11 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath,
         dx, dz = fl > 1e-3 and fwd.x / fl or 0.0, fl > 1e-3 and fwd.z / fl or 1.0
     end
 
-    -- Not into the game's water unless already in it: stop and re-plan (a goal out in the water isn't reached on foot).
+    -- Not into the game's water (unless already in it). Gentle beaches wade smoothly into deep water without a 0.6 m
+    -- drop-off and enter crossing inside Water.Steer; steep canal quays stay blocked here.
     local waterGoal = (not exit and not backtracking and not doorAlignActive) and goal or vector.create(goalX, 0, goalZ)
-    if not exit and not windowMode and not state.water.swimming and Water.StepIntoWater(feet, dx, dz, waterGoal, state.steerGoalY, trustPath) then
+    if not exit and not windowMode and not state.water.swimming
+        and Water.StepIntoWater(feet, dx, dz, waterGoal, state.steerGoalY, trustPath) then
         local move = bot.move
         move.forward, move.strafe, move.sprint = 0.0, 0.0, false
         local prevHold = state.water.holdTime or 0
@@ -880,7 +887,7 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath,
     local climbingStairs = onStairs and trustPath and state.steerGoalY ~= nil and state.steerGoalY > feet.y + 0.30
     local probeLength = trustPath and 1.2 or PROBE_LENGTH
     state.detourFailTimer = math.max(0, (state.detourFailTimer or 0) - deltaTime)
-    if exit or windowMode or state.dropVaultTimer > 0 or smartVaultKind or vaultHolding or climbingStairs then
+    if state.water.exit or windowMode or state.dropVaultTimer > 0 or smartVaultKind or vaultHolding or climbingStairs then
         state.detourTimer = 0 -- straight at the ledge / the opening / over to the lower waypoint / smart vault / stair spine
     elseif backtracking then
         state.detourTimer = 0
@@ -1120,14 +1127,23 @@ function Steering.Reset(bot)
         water.swimming = false
         water.swimTime = 0.0
         water.lastSwimAt = -1e9
+        water.lastDryY = nil
         water.exit = nil
         water.exitTime = 0.0
+        water.exitStartDist = 0.0
         water.exitJumps = 0
         water.exitSearch = 0.0
         water.badExits = nil
         water.badExitIdx = 0
         water.holdTime = 0.0
         water.dryGoal = nil
+        water.crossing = false
+        water.crossingWet = false
+        water.crossingGoal = nil
+        water.crossingFromNav = false
+        water.crossingBest = math.huge
+        water.crossingProgressAt = 0.0
+        water.crossingCooldownUntil = 0.0
     else
         state.water = Water.NewState()
     end

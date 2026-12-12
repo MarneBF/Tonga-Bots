@@ -560,6 +560,9 @@ end
 
 function Navigator.Reset(bot)
     clearTrapped(bot)
+    if bot and bot.steer and bot.steer.water and Water.CancelCrossing then
+        Water.CancelCrossing(bot.steer.water)
+    end
     local nav = bot.nav
     if nav and nav.request ~= 0 then
         NavMesh:CancelPath(nav.request)
@@ -573,6 +576,7 @@ function Navigator.Reset(bot)
     nav.request, nav.requestFrom = 0, nil
     nav.path, nav.index = {}, 1
     nav.goal = nil
+    nav.liveGoal = nil
     nav.deadEndGoal = nil
     nav.stuck = false
     nav.doorExit, nav.doorExitWanted = nil, false
@@ -677,7 +681,7 @@ local function takeFinished(bot, nav, feet, goal, state, waypoints)
             Stats.Add("pathsPartial")
             Stats.Add("pathsPartialDeadEnd")
             -- (No obstacle lifting here: the marks near the bot are what its stuck handling just placed.)
-            if nav.failed >= 2 then
+            if nav.failed >= 2 and not (bot.steer.water and (bot.steer.water.crossing or bot.steer.water.swimming)) then
                 markTrapped(bot, 15.0)
                 local escaped, kind = startEscapeMove(bot, feet)
                 if escaped and kind == "crumb" then
@@ -749,7 +753,10 @@ local function takeFinished(bot, nav, feet, goal, state, waypoints)
             Log.Limited("lifted", string.format("%s: no path from [%.1f, %.1f, %.1f] - lifting %d blocked obstacle cell(s) near it",
                 bot.name, feet.x, feet.y, feet.z, lifted))
             nav.retryTimer = 0
-        elseif onMesh and not Water.IsDeep(onMesh) and bot.steer.backtrackTimer <= 0 and (nav.meshRecoverCooldown or 0) <= 0 then
+        elseif onMesh and not Water.IsDeep(onMesh) and bot.steer.backtrackTimer <= 0 and (nav.meshRecoverCooldown or 0) <= 0
+            and not Water.InWater(feet.x, feet.y, feet.z)
+            and not (bot.steer.water and (bot.steer.water.swimming or bot.steer.water.crossing))
+            and Water.Depth(feet.x, feet.y, feet.z) < 0.5 then
             if nav.failed >= 2 then
                 markTrapped(bot, 15.0)
             end
@@ -763,7 +770,7 @@ local function takeFinished(bot, nav, feet, goal, state, waypoints)
                 bot.steer.backtrackTimer = 2.5
                 bot.steer.backtrackWater = false
                 nav.meshRecoverCooldown = 5.0
-            elseif nav.failed >= 2 and startEscapeMove(bot, feet) then
+            elseif nav.failed >= 2 and not (bot.steer.water and bot.steer.water.crossing) and startEscapeMove(bot, feet) then
                 -- On a disconnected NavMesh island or dead-end pocket: pull back out along breadcrumbs or open corridor.
                 Stats.Add("navNoPathBacktracks")
                 nav.meshRecoverCooldown = 5.0
@@ -1060,9 +1067,10 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
                     Windows.Explain(feet, goal)))
             end
         end
-        -- Waiting for a path: hold for up to 1.5 s (walking straight at a far goal meanwhile sent bots into houses), then
-        -- walk straight at the goal.
-        if nav.request ~= 0 and nav.waitTimer < 1.5 and goalDistance > 8 then
+        -- Waiting for a path: hold for up to 1.5 s on dry land (walking straight at a far goal meanwhile sent bots
+        -- into houses), then walk straight at the goal; swimmers/crossers keep swimming instead of treading water.
+        local wetMove = bot.steer.water and (bot.steer.water.swimming or bot.steer.water.crossing)
+        if not wetMove and nav.request ~= 0 and nav.waitTimer < 1.5 and goalDistance > 8 then
             nav.waitTimer += deltaTime
             bot.steer.progressMark = nil
             Stats.Add("pathWaitTicks")
@@ -1071,12 +1079,12 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
         -- Off the navmesh with no path, or the last search failed: out through the nearest door with navmesh past it,
         -- not straight at the goal (into a fence or a house wall).
         nav.doorExitCheck -= deltaTime
-        if nav.doorExitWanted and not nav.doorExit then
+        if nav.doorExitWanted and not nav.doorExit and not wetMove then
             nav.doorExitWanted = false
             markTrapped(bot, 15.0)
             startDoorExit(bot, nav, feet, 6.0, true)
         end
-        if not nav.doorExit and nav.doorExitCheck <= 0 and goalDistance > 10 then
+        if not wetMove and not nav.doorExit and nav.doorExitCheck <= 0 and goalDistance > 10 then
             nav.doorExitCheck = 2.0
             local onMesh = NavMesh:Snap(feet)
             local offMesh = not onMesh or math.abs(onMesh.y - feet.y) > 1.5 or flatDistance(onMesh, feet) > 1.0
@@ -1223,7 +1231,9 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
     updateLane(nav, waypoint, team)
     steerGoal = LocalNav.CornerLeadTarget(nav, feet, nav.laneTarget or waypoint)
     bot.steer.steerGoalY = steerGoal.y
+    nav.liveGoal = goal
     Steering.Steer(bot, transform, steerGoal, deltaTime, allowSprint, NavMesh:IsAvailable())
+    nav.liveGoal = nil
 end
 
 -- Timed for TEST PERF ("navigator", Steering included).

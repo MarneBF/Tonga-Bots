@@ -29,6 +29,7 @@ local Bot = {}
 
 -- Within this many metres (flat) of its assigned downed teammate, a reviver keeps going with an enemy in view.
 local REVIVE_UNDER_FIRE_RANGE = 20.0
+local KEEP_VIEW_OPTS = { keepView = true }
 Bot.__index = Bot
 
 -- A bot around player, a player made with PlayerManager:CreatePlayer.
@@ -125,7 +126,7 @@ local function pickRoamGoal(feet, teamId)
     local angle = math.random() * 2 * math.pi
     local distance = 20 + math.random() * 60
     local goal = NavMesh:Snap(feet + vector.create(math.cos(angle) * distance, 2, math.sin(angle) * distance))
-    if goal and Bounds.IsOutside(goal, teamId) then
+    if goal and (Bounds.IsOutside(goal, teamId) or Water.IsDeep(goal)) then
         Stats.Add("roamGoalsOutside")
         return nil
     end
@@ -347,6 +348,17 @@ function Bot:Update(deltaTime, soldier, alive)
         Stats.Add("movingTicks")
     else
         branch = "nothing"
+    end
+    -- Universal swim-exit safety net: if a bot on foot is in deep water and the active branch parked/held
+    -- without steering (e.g. flag hold, watchLastSeen, escort, fortify, or stand), steer it onto dry land.
+    local moveMag = math.abs(self.move.forward) + math.abs(self.move.strafe)
+    if not self.passive and not Bounds.IsOutsideOnFoot(self) and moveMag <= 0.1
+        and (self.steer.water.swimming or Water.InWater(feet.x, feet.y, feet.z)) then
+        local escapeGoal = (self.nav and self.nav.goal) or goal or (self.bounds and self.bounds.lastInside) or feet
+        local steerOpts = (self.combat ~= nil and self.combat.targetVisible == true) and KEEP_VIEW_OPTS or nil
+        Steering.Steer(self, transform, escapeGoal, deltaTime, true, false, steerOpts)
+        branch = "swim exit"
+        Stats.Add("waterHoldEscapes")
     end
     local separationStart = Perf.Start()
     self:ApplySeparation(transform, alive)
