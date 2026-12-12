@@ -75,7 +75,7 @@ local function isArmour(controllableType)
 end
 
 local function isGroundHull(controllableType)
-    if not controllableType then
+    if not controllableType or controllableType == "" or controllableType == "?" then
         return false
     end
     local cached = groundHullCache[controllableType]
@@ -171,7 +171,6 @@ local function refresh(deltaTime)
                 crewTeam = crewTeam, velocityX = 0.0, velocityZ = 0.0, at = now }
             local old = byId[id]
             if old then
-                entry.armour, entry.groundHull, entry.airplane, entry.type = old.armour, old.groundHull, old.airplane, old.type
                 local dt = now - old.at
                 if dt > 1e-3 then
                     local vx, vz = (position.x - old.position.x) / dt, (position.z - old.position.z) / dt
@@ -180,16 +179,22 @@ local function refresh(deltaTime)
                         entry.velocityZ = old.velocityZ + (vz - old.velocityZ) * 0.5
                     end
                 end
+            end
+            if old and old.type ~= "?" and old.type ~= "" then
+                entry.armour, entry.groundHull, entry.airplane, entry.type = old.armour, old.groundHull, old.airplane, old.type
             else
-                entry.type = vehicle.controllableType or "?"
-                entry.armour = isArmour(entry.type)
-                entry.groundHull = isGroundHull(entry.type)
-                entry.airplane = isAirplane(entry.type)
-                -- (Each type once a level; built emplacements show up here as stationary guns.)
-                if not seenTypes[entry.type] then
-                    seenTypes[entry.type] = true
-                    Log.Info(string.format("vehicles: new type %s at [%.0f, %.0f, %.0f], %d seat(s)", entry.type, position.x, position.y,
-                        position.z, vehicle.entryCount))
+                local resolvedType = (controllableType and controllableType ~= "") and controllableType or "?"
+                entry.type = resolvedType
+                if resolvedType ~= "?" then
+                    entry.armour = isArmour(resolvedType)
+                    entry.groundHull = isGroundHull(resolvedType)
+                    entry.airplane = isAirplane(resolvedType)
+                    -- (Each type once a level; built emplacements show up here as stationary guns.)
+                    if not seenTypes[resolvedType] then
+                        seenTypes[resolvedType] = true
+                        Log.Info(string.format("vehicles: new type %s at [%.0f, %.0f, %.0f], %d seat(s)", resolvedType, position.x, position.y,
+                            position.z, vehicle.entryCount))
+                    end
                 end
             end
             if entry.groundHull and entry.health and entry.health <= 0 then

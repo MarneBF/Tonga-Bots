@@ -400,20 +400,50 @@ local function release(bot, why)
     bot.drive = nil
 end
 
+local function applyTripType(d, controllableType)
+    local raw = (controllableType and controllableType ~= "" and controllableType ~= "?") and controllableType or nil
+    local lower = raw and raw:lower() or ""
+    d.typeName = raw and (raw:match("[^/]+$") or raw) or "?"
+    -- A tank or a Universal Carrier turns on its tracks (pivots); the rest steer their front wheels.
+    d.tracked = lower:find("/veh_tank_", 1, true) ~= nil or lower:find("universalcarrier", 1, true) ~= nil
+    d.heavyTank = lower:find("/veh_tank_", 1, true) ~= nil
+    d.longWheeled = lower:find("/veh_halftrack_", 1, true) ~= nil or lower:find("/veh_armoredcar_", 1, true) ~= nil
+    d.watercraft = watercraftType(raw)
+    d.amphibious = amphibiousType(raw)
+end
+
+-- If a trip began while vehicle.controllableType was unavailable ("?"), sync classification once the registry
+-- resolves the real type for the same entity, preserving seat, path, and timers.
+local function syncTripType(d, v)
+    if not d or d.typeName ~= "?" then
+        return
+    end
+    local resolved = (v and v.type and v.type ~= "?" and v.type ~= "") and v.type or nil
+    if not resolved and d.vehicle and d.vehicle.isValid then
+        local vt = d.vehicle.controllableType
+        if vt and vt ~= "" and vt ~= "?" then
+            resolved = vt
+        end
+    end
+    if not resolved then
+        return
+    end
+    applyTripType(d, resolved)
+    if d.phase == "driving" and d.seat == 0 and d.amphibious then
+        d.crew = true
+    end
+end
+
 -- A trip's state. Timers count in bot think time (the real time since the bot's last think).
 local function newTrip(vehicleId, entity, controllableType, seat, goal, phase)
-    local lower = (controllableType or ""):lower()
-    return { vehicleId = vehicleId, vehicle = entity, seat = seat, goal = goal, phase = phase, walkTime = 0.0,
-        typeName = (controllableType or "?"):match("[^/]+$") or "?",
-        -- A tank or a Universal Carrier turns on its tracks (pivots); the rest steer their front wheels.
-        tracked = lower:find("/veh_tank_", 1, true) ~= nil or lower:find("universalcarrier", 1, true) ~= nil,
-        heavyTank = lower:find("/veh_tank_", 1, true) ~= nil,
-        longWheeled = lower:find("/veh_halftrack_", 1, true) ~= nil or lower:find("/veh_armoredcar_", 1, true) ~= nil,
-        watercraft = watercraftType(controllableType), amphibious = amphibiousType(controllableType),
+    local d = { vehicleId = vehicleId, vehicle = entity, seat = seat, goal = goal, phase = phase, walkTime = 0.0,
+        typeName = "?", tracked = false, heavyTank = false, longWheeled = false, watercraft = false, amphibious = false,
         inTime = 0.0, request = 0, path = nil, waypoint = 1, repathTimer = 0.0, traceTimer = 0.0,
         progressTimer = 0.0, progressMark = nil, reverseTimer = 0.0, pivotTimer = 0.0, reverseTurn = 1.0, reverseCount = 0,
         blockedWait = 0.0, stuckTimer = 0.0, bestGoal = nil, goalMark = nil, markWaypoint = 1,
         crew = false, holdTimer = 0.0, holds = 0 }
+    applyTripType(d, controllableType)
+    return d
 end
 
 -- A bot that spawned in a vehicle's driver seat (TankDeploys): its crew. A crew stays in at the goal and holds still
@@ -3047,7 +3077,13 @@ function Driving.Update(bot, transform, goal, deltaTime, alive)
     -- An armour driver with nothing in its sights drives at enemy armour within HUNT_RANGE, not to the objective.
     -- (Not in Rush with an objective: the MCOM comes first; never overwrite a sailing amphibian's crossing goal.
     -- AA tanks never hunt heavy armour; without planes they hold near a friendly flag or their deploy area.)
-    local own = d.phase == "driving" and Vehicles.Find(d.vehicleId) or nil
+    local own = (d.phase == "driving" or d.typeName == "?") and Vehicles.Find(d.vehicleId) or nil
+    if d.typeName == "?" then
+        syncTripType(d, own)
+    end
+    if d.phase ~= "driving" then
+        own = nil
+    end
     local rushGoal = GameMode.IsRush() and goal ~= nil
     local sailingAmphib = d.watercraft and not d.ashore
     if own and own.armour and TankGun.IsAAGun(own.type) then
