@@ -68,6 +68,11 @@ function Objectives.IsHoldingInteract(bot)
     return false
 end
 
+-- Cancels any pending Rush/Cover push path owned by `bot` (called on bot removal and level unload).
+function Objectives.StopPushing(bot)
+    Rush.StopPushing(bot)
+end
+
 -- Per-life objective state (bot.objective). previous: the last life's, preserving only cross-life strategic draws while
 -- resetting all per-life transient fields and cancelling any pending Rush push path request.
 function Objectives.NewState(previous)
@@ -76,7 +81,9 @@ function Objectives.NewState(previous)
         local push = previous.rush.push
         if push and push.request and push.request ~= 0 then
             NavMesh:CancelPath(push.request)
+            push.request = 0
         end
+        previous.rush.push = nil
         rush.split = previous.rush.split
         rush.role = previous.rush.role
         rush.ringBearing = previous.rush.ringBearing

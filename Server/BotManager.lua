@@ -398,6 +398,7 @@ end
 -- teammate stays BeingRevived) and a tank deploy under way.
 local function letGo(bot)
     Navigator.Reset(bot)
+    Objectives.StopPushing(bot)
     Revive.Reset(bot)
     Driving.Forget(bot)
     Flying.Forget(bot)

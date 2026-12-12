@@ -91,6 +91,7 @@ end
 -- A new level: everything the bot carried from life to life is dropped, then a fresh start.
 function Bot:ForgetLevel()
     Navigator.Reset(self) -- (cancels a pending search)
+    Objectives.StopPushing(self)
     TankDeploys.Forget(self)
     self.nav, self.steer, self.combat, self.cover, self.grenades, self.antiTank = nil, nil, nil, nil, nil, nil
     self.supplies, self.objective = nil, nil

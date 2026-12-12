@@ -50,6 +50,7 @@ local OBSTACLE_FLAGS = bit32.bor(RayCastFlags.CheckDetailMesh, RayCastFlags.Dont
 local FLAG_ATTACK_PUSH_MIN_ENEMY = 22.0 -- m minimum enemy range to keep pushing an unsecured flag while fighting
 local FLAG_ATTACK_PUSH_STOP_DIST = 12.0 -- m distance from flag goal where combat push stops
 local FLAG_PRONE_SUPPRESSION_MIN = 0.60 -- minimum suppression before a flag attacker drops prone
+local RUSH_ATTACK_PUSH_HYSTERESIS = 2.0 -- m exit margin below Rush.ATTACKER_PUSH_MIN_RANGE for the same target
 
 local getBot = nil -- player -> Bot, set by Combat.InstallHooks
 
@@ -134,6 +135,10 @@ local function newState()
         crouchRest = 0.0,         -- > 0: stay standing (a crouch just ended) - no stance bobbing
         movedLastTick = false,    -- walked / strafed last tick (aim error)
         suppressFireTime = 0.0,   -- seconds of suppressive fire at a just-lost target's spot
+        flagPush = false,
+        rushPush = false,
+        rushPushTarget = nil,
+        rushPushObjective = nil,
     }
 end
 
@@ -167,6 +172,7 @@ function Combat.Reset(bot)
     combat.zoomHeld, combat.suppressFireTime = 0.0, 0.0
     combat.proneHold, combat.crouchHold, combat.crouchRest = 0.0, 0.0, 0.0
     combat.closingIn, combat.flagPush = false, false
+    combat.rushPush, combat.rushPushTarget, combat.rushPushObjective = false, nil, nil
     combat.pendingHits = {} -- (the old soldier's)
     combat.humanHit = nil
     -- A new life isn't behind the old one's cover.
@@ -342,57 +348,13 @@ local function fight(bot, combat, soldier, me, target, deltaTime, alive)
     if move.prone then
         armed = nil
     end
-    -- A margin each way (2 m, 0.05 suppression), so the flag push doesn't flip on and off at the thresholds and
-    -- cancel / re-request its path every tick.
-    local wasFlagPush = combat.flagPush
-    combat.flagPush = flagGoal ~= nil and not bot.cover.active
-        and aim.distance > FLAG_ATTACK_PUSH_MIN_ENEMY + (wasFlagPush and -2.0 or 0.0)
-        and combat.suppression < FLAG_PRONE_SUPPRESSION_MIN + (wasFlagPush and 0.05 or -0.05)
-    local pushing = false
-    if armed then
-        bot.cover.active = false
-        combat.crouchHold = 0
-        bot.wantCrouch = false
-        -- (Airborne, the group retake still gathering: to its rally spot, not into the attackers on the gun.)
-        local rally = GameMode.IsAirborne() and Airborne.RetakeGoal(bot, armed, me.feet)
-        if rally then
-            if Rush.PushTo(bot, me.transform, rally, deltaTime) then
-                Stats.Add("retakeRallyPushTicks")
-            end
-        elseif Rush.PushWhileFighting(bot, me.transform, deltaTime, alive) then
-            Stats.Add("defusePushTicks")
-        end
-    elseif attackTarget and aim.distance > Rush.ATTACKER_PUSH_MIN_RANGE and (not bot.cover.active or Rush.IsAggressiveAttacker(bot)) then
-        bot.cover.active = false
-        pushing = Rush.AttackerPush(bot, me.transform, deltaTime, alive)
-        if pushing then
-            -- On its feet, walking while it fights.
-            combat.proneHold = 0
-            move.prone = false
-            combat.crouchHold = 0
-            bot.wantCrouch = false
-        end
-    elseif combat.flagPush then
-        pushing = Rush.PushTo(bot, me.transform, flagGoal, deltaTime)
-        if pushing then
-            combat.proneHold = 0
-            move.prone = false
-            combat.crouchHold = 0
-            bot.wantCrouch = false
-            Stats.Add("flagAttackPushTicks")
-        end
-    elseif not bot.cover.active then
-        Rush.StopPushing(bot)
-    end
-    -- Cover. None new while an own objective is armed, nor while pushing to the MCOM (aggressive attackers never hide,
-    -- the others only at 40% health or less).
-    local health = Perception.HealthFraction(soldier.health, soldier.maxHealth)
-    local noNewCover = armed ~= nil or (pushing and ((attackTarget ~= nil and Rush.IsAggressiveAttacker(bot)) or health > 0.4))
-    Cover.Update(bot, combat, me.transform, target, aim, health, live ~= nil and live.reloading, noNewCover, deltaTime)
-    -- Swimming a second or more: the gun is down, so swim for land (or toward the enemy) on the body's rows, view kept
-    -- on the enemy; at the ledge face it and vault (the vault climbs what the soldier faces).
+    -- Swimming a second or more: the gun is down, so skip land push/cover path requests (which this branch would
+    -- immediately cancel on the same tick), keep cover cooldown ticking, and swim for land or toward the enemy.
     if (bot.steer.water.swimTime or 0) >= 1.0 then
+        combat.flagPush = false
+        combat.rushPush, combat.rushPushTarget, combat.rushPushObjective = false, nil, nil
         bot.cover.active = false
+        bot.cover.cooldown = math.max(0.0, (bot.cover.cooldown or 0.0) - deltaTime)
         Rush.StopPushing(bot)
         if bot.bounds and bot.bounds.outside then
             -- Outside combat area: let Bounds.SteerBack call Steering.Steer / Water.Steer once without double-ticking.
@@ -425,6 +387,62 @@ local function fight(bot, combat, soldier, me, target, deltaTime, alive)
             end
             Stats.Add("swimFightTicks")
         end
+    else
+        -- A margin each way (2 m, 0.05 suppression), so the flag push doesn't flip on and off at the thresholds and
+        -- cancel / re-request its path every tick.
+        local wasFlagPush = combat.flagPush
+        combat.flagPush = flagGoal ~= nil and not bot.cover.active
+            and aim.distance > FLAG_ATTACK_PUSH_MIN_ENEMY + (wasFlagPush and -2.0 or 0.0)
+            and combat.suppression < FLAG_PRONE_SUPPRESSION_MIN + (wasFlagPush and 0.05 or -0.05)
+        local rushTargetKey = attackTarget and attackTarget.key or nil
+        local sameRushTarget = combat.rushPush and combat.rushPushTarget ~= nil
+            and combat.rushPushTarget == target.id and combat.rushPushObjective == rushTargetKey
+        local rushMinRange = Rush.ATTACKER_PUSH_MIN_RANGE - (sameRushTarget and RUSH_ATTACK_PUSH_HYSTERESIS or 0.0)
+        combat.rushPush = attackTarget ~= nil and aim.distance > rushMinRange
+            and (not bot.cover.active or Rush.IsAggressiveAttacker(bot))
+        combat.rushPushTarget = combat.rushPush and target.id or nil
+        combat.rushPushObjective = combat.rushPush and rushTargetKey or nil
+        local pushing = false
+        if armed then
+            bot.cover.active = false
+            combat.crouchHold = 0
+            bot.wantCrouch = false
+            -- (Airborne, the group retake still gathering: to its rally spot, not into the attackers on the gun.)
+            local rally = GameMode.IsAirborne() and Airborne.RetakeGoal(bot, armed, me.feet)
+            if rally then
+                if Rush.PushTo(bot, me.transform, rally, deltaTime) then
+                    Stats.Add("retakeRallyPushTicks")
+                end
+            elseif Rush.PushWhileFighting(bot, me.transform, deltaTime) then
+                Stats.Add("defusePushTicks")
+            end
+        elseif combat.rushPush then
+            bot.cover.active = false
+            pushing = Rush.AttackerPush(bot, me.transform, deltaTime)
+            if pushing then
+                -- On its feet, walking while it fights.
+                combat.proneHold = 0
+                move.prone = false
+                combat.crouchHold = 0
+                bot.wantCrouch = false
+            end
+        elseif combat.flagPush then
+            pushing = Rush.PushTo(bot, me.transform, flagGoal, deltaTime)
+            if pushing then
+                combat.proneHold = 0
+                move.prone = false
+                combat.crouchHold = 0
+                bot.wantCrouch = false
+                Stats.Add("flagAttackPushTicks")
+            end
+        elseif not bot.cover.active then
+            Rush.StopPushing(bot)
+        end
+        -- Cover. None new while an own objective is armed, nor while pushing to the MCOM (aggressive attackers never hide,
+        -- the others only at 40% health or less).
+        local health = Perception.HealthFraction(soldier.health, soldier.maxHealth)
+        local noNewCover = armed ~= nil or (pushing and ((attackTarget ~= nil and Rush.IsAggressiveAttacker(bot)) or health > 0.4))
+        Cover.Update(bot, combat, me.transform, target, aim, health, live ~= nil and live.reloading, noNewCover, deltaTime)
     end
     combat.movedLastTick = math.abs(move.forward) > 0.1 or math.abs(move.strafe) > 0.1
     return "hold"
@@ -552,6 +570,7 @@ function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, own
         Rush.StopPushing(bot)
     end
     combat.flagPush = false
+    combat.rushPush, combat.rushPushTarget, combat.rushPushObjective = false, nil, nil
     if owner.revive() then
         return "owned", "revive"
     end
@@ -582,7 +601,10 @@ function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, own
     -- Unreached cover: keep walking to it while its timer runs - a cover spot blocks the enemy's view, so the enemy is
     -- usually lost just before the bot gets there; arriving there counts as reaching it.
     local cover = bot.cover
-    if cover.active and cover.stay <= 0 then
+    if cover.active and (bot.steer.water.swimTime or 0) >= 1.0 then
+        Rush.StopPushing(bot)
+        cover.active = false
+    elseif cover.active and cover.stay <= 0 then
         cover.timer -= deltaTime
         local toSpot = math.sqrt((cover.spot.x - me.feet.x) ^ 2 + (cover.spot.z - me.feet.z) ^ 2)
         if toSpot <= 0.8 then

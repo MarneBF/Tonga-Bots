@@ -22,6 +22,11 @@ local AIRBORNE_DEFUSE_HOLD = 15.0
 local AIRBORNE_DEFUSE_REACH = 4.0
 -- Airborne's defuse: a hold not pressed for this long (s) is broken (the game's TimeToKeepAlive 0.25 s).
 local AIRBORNE_HOLD_GAP = 0.2
+-- Rush.PushTo (also shared with Cover.lua): repath interval, failure backoff, straight-line probe cooldown, and goal shift.
+local PUSH_REPATH_PERIOD = 4.0
+local PUSH_FAIL_RETRY = 2.0
+local PUSH_STRAIGHT_COOLDOWN = 0.5
+local PUSH_GOAL_SHIFT = 3.0
 
 local OBSTACLE_FLAGS = bit32.bor(RayCastFlags.CheckDetailMesh, RayCastFlags.DontCheckWater, RayCastFlags.DontCheckRagdoll,
     RayCastFlags.DontCheckCharacter, RayCastFlags.DontCheckPhantoms)
@@ -138,34 +143,76 @@ end
 -- The push itself: along its own navmesh path to `goal`, as forward / strafe so the aim stays on the enemy.
 -- Also how a bot gets to its cover spot (Cover.lua). True when it set a move this tick.
 function Rush.PushTo(bot, transform, goal, deltaTime)
-    local state = bot.objective.rush
+    local state = bot and bot.objective and bot.objective.rush
+    if not state or not goal then
+        return false
+    end
     local feet = transform.trans
     local push = state.push
     if not push then
-        push = { request = 0, path = {}, goal = goal, repath = 0 }
+        push = { request = 0, requestGoal = nil, path = {}, goal = goal, repath = 0.0, retryTimer = 0.0, straightCooldown = 0.0 }
         state.push = push
     end
-    push.repath -= deltaTime
+    push.repath = math.max(0.0, (push.repath or 0.0) - deltaTime)
+    push.retryTimer = math.max(0.0, (push.retryTimer or 0.0) - deltaTime)
+    push.straightCooldown = math.max(0.0, (push.straightCooldown or 0.0) - deltaTime)
+    -- Goal shifted materially: cancel any in-flight search for the old target, drop stale waypoints, and reset backoff.
+    if push.goal and flat(goal, push.goal) > PUSH_GOAL_SHIFT then
+        if push.request ~= 0 then
+            NavMesh:CancelPath(push.request)
+            push.request = 0
+            push.requestGoal = nil
+        end
+        push.path = {}
+        push.goal = goal
+        push.repath = 0.0
+        push.retryTimer = 0.0
+        push.straightCooldown = 0.0
+    end
     if push.request ~= 0 then
         local result, waypoints = NavMesh:TakePath(push.request)
         if result == "ready" or result == "partial" then
-            push.path, push.request = waypoints or {}, 0
+            local reqGoal = push.requestGoal
+            push.request, push.requestGoal = 0, nil
+            if reqGoal and flat(goal, reqGoal) <= PUSH_GOAL_SHIFT then
+                local usable = waypoints or {}
+                while #usable > 0 and flat(usable[1], feet) < 1.5 do
+                    table.remove(usable, 1)
+                end
+                push.path = usable
+                if #usable == 0 then
+                    push.retryTimer = PUSH_FAIL_RETRY
+                else
+                    push.retryTimer = 0.0
+                    push.straightCooldown = 0.0
+                end
+            end
         elseif result ~= "pending" then
-            push.request = 0
+            push.request, push.requestGoal = 0, nil
+            push.retryTimer = PUSH_FAIL_RETRY
         end
     end
-    -- (Re)plan when the goal moved 3 m+, every 4 s, or with no path.
-    if push.request == 0 and (#push.path == 0 or push.repath <= 0 or flat(goal, push.goal) > 3) then
-        push.request = NavMesh:RequestPath(feet, goal, math.random(1, 1073741823))
+    -- (Re)plan when idle and off failure backoff, every PUSH_REPATH_PERIOD s or with no path.
+    if push.request == 0 and push.retryTimer <= 0.0 and (#push.path == 0 or push.repath <= 0.0) then
+        local req = NavMesh:RequestPath(feet, goal, math.random(1, 1073741823)) or 0
+        push.request = req
+        push.requestGoal = req ~= 0 and goal or nil
         push.goal = goal
-        push.repath = 4.0
+        push.repath = PUSH_REPATH_PERIOD
+        if req == 0 then
+            push.retryTimer = PUSH_FAIL_RETRY
+        end
     end
     while #push.path > 0 and flat(push.path[1], feet) < 1.5 do
         table.remove(push.path, 1)
     end
     local nextPoint = push.path[1]
     if not nextPoint then
+        if push.straightCooldown > 0.0 then
+            return false
+        end
         if not NavMesh:CanGoStraight(feet, goal) then
+            push.straightCooldown = PUSH_STRAIGHT_COOLDOWN
             return false -- no path yet and no straight line: hold
         end
         nextPoint = goal
@@ -196,8 +243,9 @@ end
 -- Drops the push path and cancels its pending search (a search nobody collects stays queued).
 function Rush.StopPushing(bot)
     local push = bot and bot.objective and bot.objective.rush and bot.objective.rush.push
-    if push and push.request ~= 0 then
+    if push and push.request and push.request ~= 0 then
         NavMesh:CancelPath(push.request)
+        push.request = 0
     end
     if bot and bot.objective and bot.objective.rush then
         bot.objective.rush.push = nil
