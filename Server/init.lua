@@ -126,7 +126,7 @@ DeathLog.Install(BotManager.GetBot)
 local function releaseBotInput(player)
     local bot = BotManager.GetBot(player)
     if bot then
-        bot:ReleaseInput()
+        bot:ReleaseInput(true)
     end
 end
 
