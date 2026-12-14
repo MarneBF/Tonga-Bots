@@ -29,6 +29,7 @@ local Bot = {}
 
 -- Within this many metres (flat) of its assigned downed teammate, a reviver keeps going with an enemy in view.
 local REVIVE_UNDER_FIRE_RANGE = 20.0
+local FIRE_RELEASE_GRACE = 0.25 -- seconds: covers the engine's lethal-hit state transition, then expires automatically
 Bot.__index = Bot
 
 -- A bot around player, a player made with PlayerManager:CreatePlayer.
@@ -53,6 +54,7 @@ end
 -- Per-life state, reset whenever the bot gets a new soldier.
 function Bot:ResetLife()
     self.lifeTime = 0.0
+    self.fireSuppressedUntil = 0.0
     -- turn: a vehicle's steering (EIAYaw, Movement/Driving.lua), 0 on foot; pitch / roll: a plane's (Movement/Flying.lua).
     self.move = { forward = 0, strafe = 0, turn = 0, pitch = 0, roll = 0, sprint = false, jump = false, prone = false, parachute = false, crouch = false }
     -- Gun and hands this tick: fire / zoom (sights) / reload / melee / interact (use an MCOM) held, selectWeapon a
@@ -498,8 +500,11 @@ function Bot:IsCalm()
         and not self.buildTest and not self.vehicleTestDrive
 end
 
--- Lets go of every key (the view stays where it is): the round's end screen.
-function Bot:ReleaseInput()
+-- Lets go of every key (the view stays where it is). A death transition briefly blocks stale combat decisions.
+function Bot:ReleaseInput(suppressFireForTransition)
+    if suppressFireForTransition then
+        self.fireSuppressedUntil = Clock.now + FIRE_RELEASE_GRACE
+    end
     local move, action = self.move, self.action
     move.forward, move.strafe, move.turn, move.pitch, move.roll = 0, 0, 0, 0, 0
     move.sprint, move.jump, move.prone, move.parachute, move.crouch = false, false, false, false, false
@@ -512,6 +517,11 @@ function Bot:ReleaseInput()
     end
     self.wantCrouch = false
     self:ApplyInput()
+    -- Write through once, even if the cached level already says the trigger is released.
+    self.input:SetLevel(EntryInputActionEnum.EIAFire, 0)
+    if self.sentLevels then
+        self.sentLevels[EntryInputActionEnum.EIAFire] = 0
+    end
 end
 
 -- Falling, after the think's own input: open the parachute in a long drop and roll on landing. The fall speed is the
@@ -630,6 +640,14 @@ function Bot:ApplyInput()
     self:SetLevel(EntryInputActionEnum.EIAProne, move.prone and 1 or 0)
     self:SetLevel(EntryInputActionEnum.EIAClutch, move.crouch and 1 or 0)
     local action = self.action
+    if action.fire then
+        local soldier = self.player and self.player.soldier
+        if Clock.now < (self.fireSuppressedUntil or 0) or not soldier or not soldier.isValid or not soldier.isAlive
+            or soldier.isDead or soldier.isDying or soldier.isManDown or soldier.isInteractiveManDown
+            or soldier.isBeingRevived then
+            action.fire = false
+        end
+    end
     self:SetLevel(EntryInputActionEnum.EIAFire, action.fire and 1 or 0)
     -- Aim down sights: the server zooms from input.zoomLevel; the EIAZoom button alone does nothing there.
     self:SetLevel(EntryInputActionEnum.EIAZoom, action.zoom and 1 or 0)
