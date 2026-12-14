@@ -663,8 +663,8 @@ local function onDamage(soldier, info, giverInfo)
         Perception.NoteHurt(victimPlayer.id)
         -- Release a bot's trigger before lethal damage transitions it into man-down or dead.
         local health = soldier.health
-        if victim and victimPlayer.soldier == soldier and health and damage >= health then
-            victim:ReleaseInput()
+        if victim and health and damage >= health then
+            victim:ReleaseInput(true)
         end
     end
     -- (Who hit a soldier and where: a crew turns on whoever just hit it - TankGun.)
