@@ -123,7 +123,17 @@ end)
 
 -- Where each side dies and who killed it (DeathLog.lua).
 DeathLog.Install(BotManager.GetBot)
-Events:Subscribe("Player:Killed", DeathLog.OnKilled)
+local function releaseBotInput(player)
+    local bot = BotManager.GetBot(player)
+    if bot then
+        bot:ReleaseInput()
+    end
+end
+
+Events:Subscribe("Player:Killed", function(victim, ...)
+    releaseBotInput(victim)
+    DeathLog.OnKilled(victim, ...)
+end)
 
 Events:Subscribe("Player:Created", function(player)
     BotManager.OnPlayerCreated(player)
