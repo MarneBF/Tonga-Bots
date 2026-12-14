@@ -15,6 +15,8 @@ local BadGoals = require('../Movement/BadGoals')
 local Firing = {}
 
 local REPORT_SHOTS = 300 -- a "real bullets" hit-rate line every this many shots (cumulative)
+local MELEE_LOCK_SECONDS = 2.5 -- native melee animation has no completion event exposed to server Lua
+local MELEE_TARGET_RETRY_SECONDS = 4.0 -- let a slow native takedown finish before retrying on the same target
 
 -- Rounds that just left the bot's gun crack past / into its target: suppression on a bot target.
 local function nearMiss(target, shots, getBot)
@@ -107,6 +109,9 @@ function Firing.Update(bot, combat, action, soldier, target, aim, live, info, de
     -- A newly seen enemy: react first (0.25-0.6 s, longer far away), then the aim settles over time.
     if combat.engagedId ~= target.id then
         combat.engagedId = target.id
+        combat.meleeAttempted = false
+        combat.meleeAttemptAt = 0.0
+        combat.meleeTargetId = nil
         -- A new fight at 20-70 m: 6 in 10 get behind cover first (picked up by Cover's next search).
         combat.engageCover = not bot.cover.active and distance > 20 and distance < 70 and math.random() < 0.6
         -- Faster up close: 0.20-0.35 s within 8 m, blending into the far timing by 24 m (automatics kill in
@@ -208,6 +213,15 @@ function Firing.Update(bot, combat, action, soldier, target, aim, live, info, de
         combat.prevLoaded = -1
         combat.burstShotsLeft = 0
         combat.gunAutomatic = false
+        combat.meleeAttempted = false
+        combat.meleeAttemptAt = 0.0
+        combat.meleeLockUntil = 0.0
+        combat.meleeTargetId = nil
+        combat.meleeViewYaw, combat.meleeViewPitch = nil, nil
+    end
+    if known and (live.loaded > 0 or live.spare > 0) then
+        combat.meleeAttempted = false
+        combat.meleeAttemptAt = 0.0
     end
     if known and live.state == Weapon.STATE_AUTOMATIC_FIRE and not combat.gunAutomatic then
         combat.gunAutomatic = true
@@ -241,9 +255,6 @@ function Firing.Update(bot, combat, action, soldier, target, aim, live, info, de
         end
     elseif known and live.loaded <= 0 then
         combat.burstShotsLeft = 0
-        if live.spare <= 0 and distance < 2.5 then
-            action.melee = true -- nothing to shoot with and the enemy is close: the game's own melee attack
-        end
         if live.spare > 0 then
             action.zoom = false
             if not (info and info.reloadNeedsZoomRelease and wasZoomed) then
@@ -254,8 +265,33 @@ function Firing.Update(bot, combat, action, soldier, target, aim, live, info, de
                 Log.Limited("reload", string.format("%s magazine empty (%d spare) - reloading", bot.name, live.spare))
             end
             combat.loggedReload = true
-        elseif combat.weaponSwitchTimer <= 0 then
-            switchOutOfAmmo(bot, combat, action, soldier, live)
+        else
+            local alternateSlot = live.slot == 0 and 1 or live.slot == 1 and 0 or nil
+            local alternateAmmo
+            if alternateSlot ~= nil then
+                alternateAmmo = Weapon.SlotRounds(soldier, alternateSlot) > 0
+            else
+                alternateAmmo = Weapon.SlotRounds(soldier, 0) > 0 or Weapon.SlotRounds(soldier, 1) > 0
+            end
+            local meleeLocked = Clock.now < combat.meleeLockUntil
+            local retryReady = not combat.meleeAttempted
+                or Clock.now - (combat.meleeAttemptAt or 0.0) >= MELEE_TARGET_RETRY_SECONDS
+            if distance < 2.5 and not meleeLocked and retryReady then
+                -- A tap starts the game's native attack. Hold still during its transition window, then retry or switch guns.
+                action.melee = true
+                -- Avoid repeating a request while the same target is still in the native takedown animation.
+                combat.meleeAttempted = true
+                combat.meleeAttemptAt = Clock.now
+                combat.meleeLockUntil = Clock.now + MELEE_LOCK_SECONDS
+                combat.meleeTargetId = target.id
+                combat.meleeViewYaw = bot.steer and bot.steer.viewYaw or nil
+                combat.meleeViewPitch = bot.steer and bot.steer.viewPitch or nil
+                if alternateAmmo then
+                    combat.weaponSwitchTimer = math.max(combat.weaponSwitchTimer, MELEE_LOCK_SECONDS)
+                end
+            elseif not meleeLocked and alternateAmmo and combat.weaponSwitchTimer <= 0 then
+                switchOutOfAmmo(bot, combat, action, soldier, live)
+            end
         end
     elseif outOfRange then
         combat.burstShotsLeft = 0

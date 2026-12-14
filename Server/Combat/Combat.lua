@@ -51,6 +51,8 @@ local FLAG_ATTACK_PUSH_MIN_ENEMY = 22.0 -- m minimum enemy range to keep pushing
 local FLAG_ATTACK_PUSH_STOP_DIST = 12.0 -- m distance from flag goal where combat push stops
 local FLAG_PRONE_SUPPRESSION_MIN = 0.60 -- minimum suppression before a flag attacker drops prone
 local RUSH_ATTACK_PUSH_HYSTERESIS = 2.0 -- m exit margin below Rush.ATTACKER_PUSH_MIN_RANGE for the same target
+local MELEE_HIT_TAIL_SECONDS = 1.0 -- keep paired Bot animations together briefly after a confirmed melee hit
+local MELEE_VICTIM_LOCK_SECONDS = 2.5 -- hold a Bot victim after a non-ballistic melee hit, including human attackers
 
 local getBot = nil -- player -> Bot, set by Combat.InstallHooks
 
@@ -124,6 +126,10 @@ local function newState()
         -- Ammo and weapons (Weapon).
         onSidearm = false,        -- the primary ran dry: fighting with the sidearm
         weaponSwitchTimer = 0.0,
+        meleeLockUntil = 0.0,     -- brief native melee animation window: no movement, pose changes or weapon switch
+        meleeAttempted = false,   -- one close melee before changing to an available sidearm / primary
+        meleeAttemptAt = 0.0,
+        meleeTargetId = nil,      -- target whose paired Bot state is held for a confirmed melee hit
         primaryCheckTimer = 0.0,
         ammoCheckTimer = 1.0,
         primaryRounds = -1,
@@ -166,6 +172,11 @@ function Combat.Reset(bot)
     combat.lastSeen, combat.lastSeenTimer = nil, 0.0
     combat.lostTargetId, combat.lostTargetAt = nil, -1e9
     combat.onSidearm = false
+    combat.weaponSwitchTimer = 0.0
+    combat.meleeLockUntil, combat.meleeAttempted = 0.0, false
+    combat.meleeAttemptAt = 0.0
+    combat.meleeTargetId = nil
+    combat.meleeViewYaw, combat.meleeViewPitch = nil, nil
     combat.pitchTrim, combat.gunReading, combat.aimPoint = 0.0, nil, nil
     combat.bulletSpeed, combat.bulletGravity, combat.falloffEnd = 600.0, 9.81, 0
     combat.burstShotsLeft, combat.burstShotIndex, combat.burstPause = 0, 0, 0.0
@@ -499,6 +510,12 @@ function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, own
     local feet = transform.trans
     local eyeHeight = Perception.EyeHeight(soldier.pose or 0)
     Weapon.CheckAmmo(bot, combat, soldier, deltaTime)
+    if Clock.now < (combat.meleeLockUntil or 0) then
+        -- Keep the weapon-switch delay advancing while the combat brain holds the native melee animation.
+        combat.weaponSwitchTimer = math.max(0.0, combat.weaponSwitchTimer - deltaTime)
+        return "hold"
+    end
+    combat.meleeTargetId = nil
     local fwdX, fwdZ = Steering.EnsureView(bot, transform)
     if not fwdX then
         -- (No forward to steer by: empty input.)
@@ -637,6 +654,7 @@ function Combat.AfterMovement(bot, soldier, deltaTime)
     -- Busy: a grenade or gadget out, a revive, or interact held (a weapon switch cancels an MCOM arm / defuse hold).
     local busy = bot.grenades.timer > 0 or AntiTank.Busy(bot) or (bot.supplies ~= nil and bot.supplies.action ~= nil)
         or (bot.revive ~= nil and bot.revive.started == true) or bot.action.interact
+        or bot.action.melee or Clock.now < (bot.combat.meleeLockUntil or 0)
         or Build.Busy(bot) -- (the build tool out for a fortification: Objectives/Build.lua)
     Weapon.EnsurePrimary(bot, bot.combat, soldier, bot.action, deltaTime, busy)
 end
@@ -663,8 +681,25 @@ local function onDamage(soldier, info, giverInfo)
         Perception.NoteHurt(victimPlayer.id)
         -- Release a bot's trigger before lethal damage transitions it into man-down or dead.
         local health = soldier.health
-        if victim and health and damage >= health then
-            victim:ReleaseInput(true)
+        local lethal = health and damage >= health
+        local meleeHit = false
+        if victim and giver and giver ~= victimPlayer and not giver.inVehicle
+            and not info.isBulletDamage and not info.isExplosionDamage
+            and not (giverInfo and giverInfo.damageType == 3) then
+            local attacker = getBot(giver)
+            local attackerCombat = attacker and attacker.combat
+            local untilAt = Clock.now + MELEE_VICTIM_LOCK_SECONDS
+            if attackerCombat and attackerCombat.meleeTargetId == victimPlayer.id
+                and Clock.now < (attackerCombat.meleeLockUntil or 0) then
+                untilAt = math.max(attackerCombat.meleeLockUntil, Clock.now + MELEE_HIT_TAIL_SECONDS)
+                attackerCombat.meleeLockUntil = untilAt
+            end
+            victim.combat.meleeLockUntil = math.max(victim.combat.meleeLockUntil or 0, untilAt)
+            meleeHit = true
+        end
+        if victim and (lethal or meleeHit) then
+            -- Release fire immediately, then let the bounded melee lock suppress the Bot's other actions.
+            victim:ReleaseInput(true, meleeHit and not lethal)
         end
     end
     -- (Who hit a soldier and where: a crew turns on whoever just hit it - TankGun.)
