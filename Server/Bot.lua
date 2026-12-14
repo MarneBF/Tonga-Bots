@@ -371,6 +371,20 @@ function Bot:Update(deltaTime, soldier, alive)
     Perf.Stop("movement", start) -- objectives, navigation and steering
     start = Perf.Start()
     Combat.AfterMovement(self, soldier, deltaTime)
+    local combat = self.combat
+    if combat and Clock.now < (combat.meleeLockUntil or 0) then
+        -- Don't let steering, separation, stance or a newly selected weapon interrupt the engine's melee animation.
+        move.forward, move.strafe, move.turn, move.pitch, move.roll = 0, 0, 0, 0, 0
+        move.sprint, move.jump, move.prone, move.parachute, move.crouch = false, false, false, false, false
+        self.action.fire, self.action.zoom, self.action.reload, self.action.selectWeapon = false, false, false, 0
+        self.wantCrouch = false
+        if self.steer and combat.meleeViewYaw ~= nil then
+            self.steer.viewYaw = combat.meleeViewYaw
+            self.steer.viewPitch = combat.meleeViewPitch or self.steer.viewPitch
+        end
+    elseif combat then
+        combat.meleeViewYaw, combat.meleeViewPitch = nil, nil
+    end
     self:ApplyPose(soldier, deltaTime)
     self:ApplyInput()
     Perf.Stop("inputPose", start)
@@ -380,6 +394,7 @@ end
 -- teammate line-of-fire blocking without jamming narrow doors.
 function Bot:ApplySeparation(transform, alive)
     if self.action.interact or (self.revive and self.revive.started) or Build.Busy(self)
+        or (self.combat and Clock.now < (self.combat.meleeLockUntil or 0))
         or self.move.prone or (self.cover and self.cover.active and self.cover.stay > 0)
         or self.order.kind == "stop" then
         return
@@ -500,10 +515,31 @@ function Bot:IsCalm()
         and not self.buildTest and not self.vehicleTestDrive
 end
 
--- Lets go of every key (the view stays where it is). A death transition briefly blocks stale combat decisions.
-function Bot:ReleaseInput(suppressFireForTransition)
+-- Releases all keys for a stop, or only the trigger during a death transition. A nonlethal melee hit can also clear
+-- the victim's current input levels without calling SetPose.
+function Bot:ReleaseInput(suppressFireForTransition, clearOtherInputs)
     if suppressFireForTransition then
         self.fireSuppressedUntil = Clock.now + FIRE_RELEASE_GRACE
+        if clearOtherInputs then
+            local move, action = self.move, self.action
+            move.forward, move.strafe, move.turn, move.pitch, move.roll = 0, 0, 0, 0, 0
+            move.sprint, move.jump, move.prone, move.parachute, move.crouch = false, false, false, false, false
+            for key, value in pairs(action) do
+                if type(value) == "boolean" then
+                    action[key] = false
+                else
+                    action[key] = 0
+                end
+            end
+            self.wantCrouch = false
+        end
+        self.action.fire = false
+        self:ApplyInput()
+        self.input:SetLevel(EntryInputActionEnum.EIAFire, 0)
+        if self.sentLevels then
+            self.sentLevels[EntryInputActionEnum.EIAFire] = 0
+        end
+        return
     end
     local move, action = self.move, self.action
     move.forward, move.strafe, move.turn, move.pitch, move.roll = 0, 0, 0, 0, 0
@@ -579,6 +615,9 @@ end
 
 -- Sustained crouch through the game's pose setter every 0.25 s - a held crouch button turns into prone in BFV.
 function Bot:ApplyPose(soldier, deltaTime)
+    if self.combat and Clock.now < (self.combat.meleeLockUntil or 0) then
+        return
+    end
     self.reviveStandWindow = (self.reviveStandWindow or 0) - deltaTime
     self.poseTimer -= deltaTime
     if self.poseTimer > 0 then
