@@ -13,8 +13,23 @@ local TankGun = require('Combat/TankGun')
 local TankDeploys = {}
 
 local TANKS_PER_TEAM = 3
--- Planes from the same spawners with the pilot kit; half the time when a tank could go too.
-local PLANES_PER_TEAM = 1
+-- Enabled plane spawners per team, refreshed with the spawner scan. Bots use them, and leave
+-- one free while a human is on that team. A fixed cap of 1 left Fjell's five spawners empty.
+local planeSlotsByTeam = { [1] = 0, [2] = 0 }
+
+-- How many bot planes this team may have. slots: enabled plane spawners. humans: real players.
+local function botPlaneCap(slots, humans)
+    if slots <= 0 then
+        return 0
+    end
+    if humans > 0 then
+        if slots > 1 then
+            return slots - 1
+        end
+        return 0
+    end
+    return slots
+end
 local PILOT_KITS = { "Gameplay/Kits/GERPilot", "Gameplay/Kits/UKPilot", "Gameplay/Kits/JPNPilot", "Gameplay/Kits/USPacificPilot" }
 local READY_TIMEOUT = 14.0 -- (then the team's deploys pause 20 s)
 local MIN_WAIT = 4.0       -- (clients stream the bundle before the vehicle appears)
@@ -52,6 +67,7 @@ local levelStart = 0.0 -- (Clock.now at the level load: the refusal log's "s int
 function TankDeploys.Reset()
     spawners, scanTimer, refused, pauseUntil, pending, pendingAA, deployedAATanks, seenSpawners = {}, 0.0, {}, {}, {}, {}, {}, {}
     lastSpawners = nil
+    planeSlotsByTeam = { [1] = 0, [2] = 0 }
     levelStart = Clock.now
 end
 
@@ -61,6 +77,10 @@ end
 
 local function isHalftrack(typeName)
     return (typeName or ""):lower():find("halftrack", 1, true) ~= nil
+end
+
+local function allowedPlane(name)
+    return name:lower():find("/vehicle_airplane_", 1, true) ~= nil
 end
 
 -- A plane's weapon parts by unlock name, best first (unmatched parts stay random). Fighters take cannons (light MGs
@@ -107,6 +127,23 @@ local function botTanks(team, isBot)
     return botVehicles(team, isBot, "tank")
 end
 
+local function humansOnTeam(team)
+    local count = 0
+    for _, player in ipairs(PlayerManager:GetPlayers()) do
+        if player.teamId == team and player.onlineId ~= 0 then
+            count = count + 1
+        end
+    end
+    return count
+end
+
+local function planesOpenFor(team, isBot)
+    if isBot == nil then
+        return false
+    end
+    return botVehicles(team, isBot, "plane") < botPlaneCap(planeSlotsByTeam[team] or 0, humansOnTeam(team))
+end
+
 local function rescan(deltaTime)
     scanTimer -= deltaTime
     if scanTimer > 0 then
@@ -142,6 +179,26 @@ local function rescan(deltaTime)
         end
         entity = iterator:Next()
     end
+    local count = { [1] = 0, [2] = 0 }
+    for _, spawner in ipairs(spawners) do
+        if spawner.isValid then
+            local asSpawn = SpawnEntity(spawner)
+            if asSpawn == nil or asSpawn.isEnabled then
+                for team = 1, 2 do
+                    for _, name in ipairs(spawner:GetVehicleBundles(team) or {}) do
+                        if allowedPlane(name) then
+                            count[team] = count[team] + 1
+                            break
+                        end
+                    end
+                end
+            end
+        end
+    end
+    if count[1] ~= planeSlotsByTeam[1] or count[2] ~= planeSlotsByTeam[2] then
+        Log.Notice(string.format("plane slots: team 1 has %d, team 2 has %d", count[1], count[2]))
+    end
+    planeSlotsByTeam = count
     if #spawners ~= lastSpawners then
         lastSpawners = #spawners
         Log.Limited("vehicle spawners", string.format("tank deploys: %d spawner(s) offer vehicles", #spawners))
@@ -210,10 +267,6 @@ local function allowed(name)
     return true
 end
 
-local function allowedPlane(name)
-    return name:lower():find("/vehicle_airplane_", 1, true) ~= nil
-end
-
 local function selectKit(bot, kits)
     for _, name in ipairs(kits) do
         local container = ResourceManager:SearchForDataContainer(name)
@@ -265,7 +318,7 @@ function TankDeploys.Wanted(bot, isBot)
     end
     isBotFn = isBot -- (Begin's plane count)
     return #spawners > 0 and (pauseUntil[team] or 0) < Clock.now
-        and (botTanks(team, isBot) < TANKS_PER_TEAM or botVehicles(team, isBot, "plane") < PLANES_PER_TEAM)
+        and (botTanks(team, isBot) < TANKS_PER_TEAM or planesOpenFor(team, isBot))
 end
 
 -- Starts a tank deploy for a dead bot: the tanker kit, a spawner and a bundle. True when one is under way
@@ -275,7 +328,7 @@ function TankDeploys.Begin(bot)
     local team = player.teamId
     local isBot = isBotFn
     local tanksOpen = not isBot or botTanks(team, isBot) < TANKS_PER_TEAM
-    local planesOpen = isBot ~= nil and botVehicles(team, isBot, "plane") < PLANES_PER_TEAM
+    local planesOpen = planesOpenFor(team, isBot)
     local kind = planesOpen and (not tanksOpen or math.random() < 0.5) and "plane" or "tank"
     local options, skipped = collect(team, kind, player.id)
     if #options == 0 and kind == "plane" and tanksOpen then
