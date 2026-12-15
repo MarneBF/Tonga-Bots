@@ -13,7 +13,7 @@ local TankGun = require('Combat/TankGun')
 local TankDeploys = {}
 
 local TANKS_PER_TEAM = 3
--- Enabled plane spawners per team, refreshed with the spawner scan. Bots use them, and leave
+-- Plane spawners each team owns, refreshed with the spawner scan. Bots use them, and leave
 -- one free while a human is on that team. A fixed cap of 1 left Fjell's five spawners empty.
 local planeSlotsByTeam = { [1] = 0, [2] = 0 }
 
@@ -183,13 +183,14 @@ local function rescan(deltaTime)
     for _, spawner in ipairs(spawners) do
         if spawner.isValid then
             local asSpawn = SpawnEntity(spawner)
-            if asSpawn == nil or asSpawn.isEnabled then
-                for team = 1, 2 do
-                    for _, name in ipairs(spawner:GetVehicleBundles(team) or {}) do
-                        if allowedPlane(name) then
-                            count[team] = count[team] + 1
-                            break
-                        end
+            -- Owned, not isEnabled: a spawner reads disabled while its plane is out, so the cap would shrink as it fills.
+            for team = 1, 2 do
+                -- (GetVehicleBundles(team) filters by the team's faction, not the owner: Fjell's 12 offer every plane to both.)
+                local ownTeam = asSpawn == nil or asSpawn.team == team
+                for _, name in ipairs(ownTeam and spawner:GetVehicleBundles(team) or {}) do
+                    if allowedPlane(name) then
+                        count[team] = count[team] + 1
+                        break
                     end
                 end
             end
