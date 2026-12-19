@@ -285,6 +285,18 @@ function Build.IsWire(category, data)
     return false
 end
 
+-- True for a bridge (by its category or its unlock's name).
+function Build.IsBridge(category, data)
+    if string.lower(tostring(category or "")):find("bridge", 1, true) then
+        return true
+    end
+    local unlock = data and data.ReconstructionCategorization
+    if unlock and unlock:Is("UnlockAsset") then
+        return string.lower(tostring(UnlockAsset(unlock).name or "")):find("bridge", 1, true) ~= nil
+    end
+    return false
+end
+
 -- Whether the build tool would work on `piece` for `team` (the game's own checks): not locked, build team 0 or ours.
 function Build.ToolCanBuild(piece, team)
     local buildTeam = piece.buildTeam or 0

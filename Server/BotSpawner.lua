@@ -229,6 +229,8 @@ end
 
 -- The side ("Allied" / "Axis") each team's kits were accepted from, learned from the first accepted kit.
 local teamSides = {}
+local kitsCache = nil
+local rejectedKits = {} -- teamId -> { [kitName] = true }
 
 -- The spawn points / team spawners read for each team, kept a second (spawnPoints / teamSpawners below).
 local pointsCache, spawnersCache = {}, {}
@@ -236,6 +238,8 @@ local basePoints, basePointCount = {}, -1 -- (noteBasePoints below)
 
 function BotSpawner.OnLevelLoaded()
     teamSides = {}
+    kitsCache = nil
+    rejectedKits = {}
     pointsCache, spawnersCache = {}, {}
     basePoints, basePointCount = {}, -1
     shipBorneCache = {}
@@ -243,14 +247,25 @@ function BotSpawner.OnLevelLoaded()
     refusedBeacons = {}
 end
 
--- The loaded kits as { side, class, kit }.
+-- The loaded kits as { name, side, class, kit }, cached for the current level.
 local function loadedKits()
+    if kitsCache then
+        return kitsCache
+    end
     local kits = {}
     for _, entry in ipairs(KIT_NAMES) do
         local container = ResourceManager:SearchForDataContainer(entry.name)
         if container then
-            table.insert(kits, { side = entry.side, class = entry.class, kit = VeniceSoldierCustomizationAsset(container) })
+            table.insert(kits, {
+                name = entry.name,
+                side = entry.side,
+                class = entry.class,
+                kit = VeniceSoldierCustomizationAsset(container),
+            })
         end
+    end
+    if #kits > 0 then
+        kitsCache = kits
     end
     return kits
 end
@@ -262,32 +277,106 @@ local function mul32(a, b)
     return ((high * b) % 4294967296 * 65536 + low * b) % 4294967296
 end
 
+local ELITE_TOKENS = {
+    "elite", "ernst", "seamus", "wilhelm", "hanna", "norman", "ilse",
+    "keisuke", "misaki", "steve", "akira", "siegfried", "jonathan",
+    "charlotte", "gisele", "jean",
+}
+
+local FEMALE_TOKENS = {
+    "female", "woman", "girl", "anna", "beatrice", "claire", "elizabeth",
+    "eva", "freya", "helga", "ingrid", "klara", "monika", "olga", "rachel",
+    "sophie", "ursula", "valerie", "lotte", "astrid", "june", "grace",
+    "mae", "yoko", "haruka", "sakura",
+}
+
+local MALE_WEIGHT = 18 -- ~95% standard male soldiers, ~5% female soldiers
+
+-- An asset's name in lower case ("" for anything that isn't an asset).
+local function assetText(obj)
+    if not obj or not obj:Is("Asset") then
+        return ""
+    end
+    return string.lower(tostring(obj.Name or ""))
+end
+
+local function matchesAnyToken(text, tokens)
+    if text == "" then
+        return false
+    end
+    for _, token in ipairs(tokens) do
+        if text:find(token, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+local function isFemaleText(text)
+    if text == "" then
+        return false
+    end
+    if matchesAnyToken(text, FEMALE_TOKENS) then
+        return true
+    end
+    if text:find("_f_", 1, true) or text:find("/f_", 1, true) or text:match("^f_") or text:match("_f$") then
+        return true
+    end
+    return false
+end
+
 local function randomLook(kit, seed)
     local items = kit.CharacterList and kit.CharacterList.Characters or {}
     if #items == 0 then
         return {}
     end
-    seed = (mul32(seed, 2654435761) + 1) % 4294967296
-    local character = items[seed % #items + 1].Character
-    if not character then
+    local weightedPool = {}
+    local fallbackPool = {}
+    for _, item in ipairs(items) do
+        local ch = item.Character
+        if ch then
+            table.insert(fallbackPool, ch)
+            local text = assetText(ch) .. " " .. assetText(ch.UnlockData)
+            if not matchesAnyToken(text, ELITE_TOKENS) then
+                local weight = isFemaleText(text) and 1 or MALE_WEIGHT
+                for _ = 1, weight do
+                    table.insert(weightedPool, ch)
+                end
+            end
+        end
+    end
+    local pool = #weightedPool > 0 and weightedPool or fallbackPool
+    if #pool == 0 then
         -- Some CharacterList items have no Character asset (unresolved for this team/faction, e.g. "!bots add <n> <team>"):
         -- a default look instead of indexing nil every tick and never finishing the loadout.
         return {}
     end
+    seed = (mul32(seed, 2654435761) + 1) % 4294967296
+    local character = pool[seed % #pool + 1]
+    local charText = assetText(character) .. " " .. assetText(character.UnlockData)
+    local charIsFemale = isFemaleText(charText)
     local visual = { character.UnlockData }
     for _, slot in ipairs(character.Slots or {}) do
         local options = {}
+        local allOptions = {}
         if slot.typeInfo.name == "MeshSlot" then
             for _, mesh in ipairs(MeshSlot(slot).Meshes or {}) do
                 local unlocks = mesh.UnlockAssets
                 if unlocks and unlocks[1] then
-                    table.insert(options, unlocks[1])
+                    local unlock = unlocks[1]
+                    table.insert(allOptions, unlock)
+                    local uText = assetText(unlock)
+                    local blocked = matchesAnyToken(uText, ELITE_TOKENS) or (not charIsFemale and isFemaleText(uText))
+                    if not blocked then
+                        table.insert(options, unlock)
+                    end
                 end
             end
         end
+        local chosenOptions = #options > 0 and options or allOptions
         seed = (mul32(seed, 2654435761) + 1) % 4294967296
-        if #options > 0 then
-            table.insert(visual, options[(seed // 256) % #options + 1])
+        if #chosenOptions > 0 then
+            table.insert(visual, chosenOptions[(seed // 256) % #chosenOptions + 1])
         end
     end
     return visual
@@ -452,35 +541,42 @@ local function classesByNeed(player)
 end
 
 -- Selects a kit with a random look: a variant of the class the team needs most, else any class; once a team's side is
--- known, the other side's kits are skipped (they're refused). True when one was accepted.
+-- known, the other side's kits (and any variant previously refused for this team) are skipped. True when one was accepted.
 function BotSpawner.SelectKit(bot)
     local player = bot.player
+    local teamId = player.teamId
     local kits = loadedKits()
-    local side = teamSides[player.teamId]
+    local side = teamSides[teamId]
+    local rejected = rejectedKits[teamId]
+    if not rejected then
+        rejected = {}
+        rejectedKits[teamId] = rejected
+    end
     local wanted = classesByNeed(player)[1].class
     bot.lookSeed = bot.lookSeed or math.random(0, 268435455) -- (one per bot)
     local function try(class)
         local variants = {}
         for _, entry in ipairs(kits) do
-            if (not class or entry.class == class) and (not side or entry.side == side) then
+            if not rejected[entry.name] and (not class or entry.class == class) and (not side or entry.side == side) then
                 table.insert(variants, entry)
             end
         end
         while #variants > 0 do
             local entry = table.remove(variants, math.random(#variants))
             if player:SelectUnlockAssets(entry.kit, randomLook(entry.kit, bot.lookSeed), {}) then
-                teamSides[player.teamId] = entry.side
+                teamSides[teamId] = entry.side
                 bot.kit = entry.kit
                 bot.kitClass = entry.class -- "Assault" / "Medic" / "Support" / "Recon"
                 return true
             end
+            rejected[entry.name] = true
         end
         return false
     end
     if try(wanted) or try(nil) then
         return true
     end
-    Log.Limited("no kit", string.format("%s: no kit of team %d accepted (%d kits loaded)", bot.name, player.teamId, #kits))
+    Log.Limited("no kit", string.format("%s: no kit of team %d accepted (%d kits loaded)", bot.name, teamId, #kits))
     return false
 end
 
