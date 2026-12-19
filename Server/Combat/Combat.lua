@@ -72,8 +72,29 @@ local function moveOnRows(bot, transform, point)
     return true
 end
 
+-- Per-life temperament, so a squad doesn't react, pause and shoot in lockstep. Each scales #55's timing by a small
+-- pace factor (reaction and burst pauses, see Firing) and shapes stance and footwork:
+--   "rusher" (~38%): a little quicker, crouches least, strafes most
+--   "skirmisher" (~37%): the middle
+--   "suppressor" (~25%): a little slower, takes cover and crouches most, holds still more, one round longer bursts
+local function rollTemperament()
+    local r = math.random()
+    if r < 0.38 then
+        return "rusher", 0.88 + math.random() * 0.12
+    elseif r < 0.75 then
+        return "skirmisher", 0.95 + math.random() * 0.13
+    end
+    return "suppressor", 1.02 + math.random() * 0.13
+end
+
+local CROUCH_CHANCE_SCALE = { rusher = 0.5, skirmisher = 1.0, suppressor = 1.6 }
+local STRAFE_RATE = { rusher = 0.75, skirmisher = 0.6, suppressor = 0.35 } -- strafe taps per second between bursts
+local STRAFE_SIDE_KEEP = 0.7 -- share of strafe taps toward the bot's current side (the rest counter-strafe)
+local STRAFE_CLEARANCE = 2.4 -- m free to that side, else the other side
+
 -- Per-life combat state (bot.combat).
 local function newState()
+    local temperament, pace = rollTemperament()
     return {
         -- Perception / target choice (Targeting).
         targetId = nil,           -- player id of the target (visible or the nearest enemy)
@@ -137,6 +158,10 @@ local function newState()
         crouchRest = 0.0,         -- > 0: stay standing (a crouch just ended) - no stance bobbing
         movedLastTick = false,    -- walked / strafed last tick (aim error)
         suppressFireTime = 0.0,   -- seconds of suppressive fire at a just-lost target's spot
+        temperament = temperament, -- per life (rollTemperament)
+        pace = pace,              -- reaction / burst-pause scale of the temperament (0.88-1.15)
+        strafeSide = 1,           -- the side strafe taps favour (-1 left, 1 right)
+        strafeSideTimer = 0.0,    -- s until the favoured side is rolled again
         flagPush = false,
         rushPush = false,
         rushPushTarget = nil,
@@ -177,6 +202,8 @@ function Combat.Reset(bot)
     combat.zoomActive, combat.zoomHeld, combat.suppressFireTime = false, 0.0, 0.0
     combat.proneHold, combat.crouchHold, combat.crouchRest = 0.0, 0.0, 0.0
     combat.movedLastTick = false
+    combat.temperament, combat.pace = rollTemperament()
+    combat.strafeSide, combat.strafeSideTimer = (math.random() < 0.5) and -1 or 1, 0.0
     combat.closingIn, combat.flagPush = false, false
     combat.rushPush, combat.rushPushTarget, combat.rushPushObjective = false, nil, nil
     combat.pendingHits = {} -- (the old soldier's)
@@ -223,10 +250,12 @@ end
 
 -- Stance while fighting: prone past 45 m (unless pushing an unsecured flag) or under heavy suppression (3-6 s);
 -- crouch at 15-45 m only behind waist-high cover (4-8 s, then 6-10 s standing), via the pose setter, never the button.
--- Hold position; strafe taps only between bursts (moving widens the gun's spread).
+-- Hold position; strafe taps only between bursts (moving widens the gun's spread). The temperament sets how often a
+-- bot crouches and strafes, and strafe taps keep to one side for a few seconds (cutting an angle) unless a wall is there.
 local function updateStance(bot, combat, me, aim, deltaTime, attackingFlag)
     local move = bot.move
     local range = aim.distance
+    local temperament = combat.temperament or "skirmisher"
     if combat.proneHold <= 0 and combat.reactionTimer <= 0 then
         local openProne = not attackingFlag and range > 45 and math.random() < 0.12 * deltaTime
         local suppressedProne = combat.suppression > FLAG_PRONE_SUPPRESSION_MIN and math.random() < 0.6 * deltaTime
@@ -245,7 +274,7 @@ local function updateStance(bot, combat, me, aim, deltaTime, attackingFlag)
     local prone = combat.proneHold > 0
     if not prone and combat.crouchHold <= 0 and combat.crouchRest <= 0 and combat.reactionTimer <= 0 then
         local coverAhead = false
-        if range > 15 and range < 45 and math.random() < 0.15 * deltaTime then
+        if range > 15 and range < 45 and math.random() < 0.15 * (CROUCH_CHANCE_SCALE[temperament] or 1.0) * deltaTime then
             local waist = me.feet + vector.create(0, 0.8, 0)
             local out = waist + vector.create(aim.dx / aim.horizontal * 2.5, 0, aim.dz / aim.horizontal * 2.5)
             coverAhead = RaycastManager:Raycast(waist, out, OBSTACLE_FLAGS, 0.98) ~= nil
@@ -267,8 +296,25 @@ local function updateStance(bot, combat, me, aim, deltaTime, attackingFlag)
     bot.wantCrouch = not prone and combat.crouchHold > 0
     move.prone = prone
     move.forward = 0
-    if not prone and not bot.action.fire and combat.burstShotsLeft <= 0 and math.random() < 0.6 * deltaTime then
-        move.strafe = math.random() < 0.5 and -0.8 or 0.8
+    combat.strafeSideTimer -= deltaTime
+    if combat.strafeSideTimer <= 0 then
+        combat.strafeSide = (math.random() < 0.5) and -1 or 1
+        combat.strafeSideTimer = 2.5 + math.random() * 3.0
+    end
+    if not prone and not bot.action.fire and combat.burstShotsLeft <= 0
+        and math.random() < (STRAFE_RATE[temperament] or 0.6) * deltaTime then
+        local side = math.random() < STRAFE_SIDE_KEEP and combat.strafeSide or -combat.strafeSide
+        -- A wall or rock that side: the other side. (A positive strafe moves along -right, as moveOnRows.)
+        local r = me.transform.right
+        local rowR = math.sqrt(r.x * r.x + r.z * r.z)
+        local from = me.feet + vector.create(0, 0.9, 0)
+        local to = rowR > 1e-3 and from + vector.create(-r.x / rowR * side * STRAFE_CLEARANCE, 0, -r.z / rowR * side * STRAFE_CLEARANCE)
+        if to and RaycastManager:Raycast(from, to, OBSTACLE_FLAGS, 0.98) ~= nil then
+            side = -side
+            combat.strafeSide = side
+            Stats.Add("strafeFlips")
+        end
+        move.strafe = side * 0.8
         Stats.Add("strafes")
     end
 end
