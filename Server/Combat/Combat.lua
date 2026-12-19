@@ -52,6 +52,16 @@ local FLAG_ATTACK_PUSH_MIN_ENEMY = 22.0 -- m minimum enemy range to keep pushing
 local FLAG_ATTACK_PUSH_STOP_DIST = 12.0 -- m distance from flag goal where combat push stops
 local FLAG_PRONE_SUPPRESSION_MIN = 0.60 -- minimum suppression before a flag attacker drops prone
 local RUSH_ATTACK_PUSH_HYSTERESIS = 2.0 -- m exit margin below Rush.ATTACKER_PUSH_MIN_RANGE for the same target
+-- Objective momentum: an attacker with a flag to take or an MCOM to arm.
+--   * Between bursts, at long range, not under fire: a short sprint toward the objective (sights down first, so the
+--     next shot settles again as #55 designed). Steering's own turn and stairs limits still decide the sprint itself.
+--   * A lost enemy's spot is watched only briefly, and gunfire is only turned to when it's close; then on the move.
+local DASH_MIN_RANGE = 45.0       -- m: no dash with the enemy nearer than this
+local DASH_STOP_RANGE = 38.0      -- m: a dash ends once the enemy is this near
+local DASH_MAX_SUPPRESSION = 0.25 -- no dash while being shot at this much
+local OBJECTIVE_WATCH_MIN = 1.0   -- s an objective attacker watches where it lost an enemy (also covers the 1.2 s burst)
+local OBJECTIVE_WATCH_SPAN = 0.5
+local OBJECTIVE_HEARD_MAX = 40.0  -- m: gunfire further than this doesn't stop an objective attacker
 
 local getBot = nil -- player -> Bot, set by Combat.InstallHooks
 
@@ -122,6 +132,11 @@ local function newState()
         loggedOutOfRange = false,
         closingIn = false,        -- the target is beyond the gun's effective range: path toward it
         closingInEndedAt = -1e9,
+        dashTimer = 0.0,          -- s left of a sprint toward the objective between bursts (Objective momentum)
+        dashCooldown = 0.0,       -- s until the next dash may start
+        watchCap = 0.0,           -- s this watch may last for an objective attacker (0: not capped)
+        watchStartedAt = -1e9,
+        prevLastSeenTimer = 0.0,
         weaponInfo = {},          -- slot -> Weapon.Info (false: unreadable)
         -- Ammo and weapons (Weapon).
         onSidearm = false,        -- the primary ran dry: fighting with the sidearm
@@ -178,6 +193,8 @@ function Combat.Reset(bot)
     combat.proneHold, combat.crouchHold, combat.crouchRest = 0.0, 0.0, 0.0
     combat.movedLastTick = false
     combat.closingIn, combat.flagPush = false, false
+    combat.dashTimer, combat.dashCooldown = 0.0, 0.0
+    combat.watchCap, combat.watchStartedAt, combat.prevLastSeenTimer = 0.0, -1e9, 0.0
     combat.rushPush, combat.rushPushTarget, combat.rushPushObjective = false, nil, nil
     combat.pendingHits = {} -- (the old soldier's)
     combat.humanHit = nil
@@ -219,6 +236,23 @@ local function flagAttackGoal(bot, team, feet)
         return nil
     end
     return goal
+end
+
+-- Where an attacker with an objective is going: the MCOM to arm (Rush-like modes) or the flag to take, else nil.
+local function objectivePushGoal(bot, team, feet)
+    if GameMode.IsRushLike() then
+        local mcom = Rush.AttackTarget(bot, feet)
+        return mcom and mcom.position or nil
+    end
+    return flagAttackGoal(bot, team, feet)
+end
+
+-- Stop a dash (the fight takes over again from the next tick).
+local function endDash(combat)
+    if combat.dashTimer > 0 then
+        combat.dashTimer = 0.0
+        combat.dashCooldown = 3.0 + math.random() * 2.0
+    end
 end
 
 -- Stance while fighting: prone past 45 m (unless pushing an unsecured flag) or under heavy suppression (3-6 s);
@@ -343,6 +377,23 @@ local function fight(bot, combat, soldier, me, target, deltaTime, alive)
         Log.Limited("back in range", string.format("%s back within the effective range (%.1f of %.1f m) - aiming again", bot.name, range, effectiveRange))
     end
 
+    -- A dash toward the objective in progress: on until its time is up, the enemy is near, or it shoots at this bot.
+    if combat.dashTimer > 0 then
+        combat.dashTimer -= deltaTime
+        local p = target.position
+        local range = math.sqrt((p.x - me.feet.x) ^ 2 + (p.z - me.feet.z) ^ 2)
+        local goal = combat.dashTimer > 0 and range > DASH_STOP_RANGE and combat.attackerTimer <= 0
+            and combat.suppression < DASH_MAX_SUPPRESSION and objectivePushGoal(bot, me.team, me.feet) or nil
+        if goal then
+            bot.action.fire = false
+            bot.action.zoom = false
+            Stats.Add("objectiveDashTicks")
+            return "navigate", goal, true
+        end
+        endDash(combat)
+    end
+    combat.dashCooldown = math.max(0.0, combat.dashCooldown - deltaTime)
+
     local prevYaw = bot.steer.viewYaw
     local aim = Aiming.Aim(bot, combat, me, target, deltaTime)
     if not aim then
@@ -426,6 +477,26 @@ local function fight(bot, combat, soldier, me, target, deltaTime, alive)
             and (not bot.cover.active or Rush.IsAggressiveAttacker(bot))
         combat.rushPushTarget = combat.rushPush and target.id or nil
         combat.rushPushObjective = combat.rushPush and rushTargetKey or nil
+        -- Between bursts at long range, not under fire: a short sprint toward the objective (Objective momentum). The
+        -- sights come down first (clearZoom), so the next shot settles again; the target is kept.
+        local dashGoal = (combat.rushPush and attackTarget and attackTarget.position) or (combat.flagPush and flagGoal) or nil
+        if dashGoal and not armed and combat.dashCooldown <= 0 and aim.distance >= DASH_MIN_RANGE
+            and combat.burstShotsLeft <= 0 and combat.burstPause > 0.1 and not bot.action.fire
+            and combat.attackerTimer <= 0 and combat.suppression < DASH_MAX_SUPPRESSION
+            and not move.prone and (bot.steer.water.swimTime or 0) <= 0 then
+            combat.dashTimer = 1.2 + math.random() * 0.6
+            clearZoom(combat)
+            bot.action.fire = false
+            bot.action.zoom = false
+            bot.cover.active = false
+            combat.crouchHold = 0
+            bot.wantCrouch = false
+            Rush.StopPushing(bot)
+            Stats.Add("objectiveDashes")
+            Log.Limited("dash", string.format("%s dashing %.1f s toward its objective between bursts (enemy %.0f m)",
+                bot.name, combat.dashTimer, aim.distance))
+            return "navigate", dashGoal, true
+        end
         local pushing = false
         if armed then
             bot.cover.active = false
@@ -554,6 +625,12 @@ function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, own
     combat.proneHold -= deltaTime
     Targeting.TakeHits(bot, combat, alive, me)
     local target = Targeting.Update(bot, combat, deltaTime, alive, me, objective)
+    -- A new watch (Targeting just set lastSeenTimer up: an enemy lost, or gunfire heard): its cap is decided below.
+    if combat.lastSeenTimer > combat.prevLastSeenTimer + 0.01 then
+        combat.watchStartedAt = Clock.now
+        combat.watchCap = -1
+    end
+    combat.prevLastSeenTimer = combat.lastSeenTimer
     local visible = target ~= nil and combat.targetVisible == true
     checkHumanHit(bot, combat, alive, me, target, visible)
     -- An active objective interact hold (isHoldingInteract: rush.hold, i.e. arming or defusing through Rush.lua; not
@@ -606,6 +683,7 @@ function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, own
     combat.crouchHold = 0
     combat.crouchRest = 0
     combat.closingIn = false
+    endDash(combat) -- (a dash is only between bursts at a visible enemy; out of sight, the order runs on its own)
     -- (No enemy in view: the walking path takes over - except on the way to unreached cover, kept below.)
     if not (bot.cover.active and bot.cover.stay <= 0) then
         Rush.StopPushing(bot)
@@ -666,6 +744,25 @@ function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, own
             return "hold"
         end
         cover.active, cover.cooldown = false, 6.0
+    end
+    -- An attacker with an objective: a lost enemy's spot is watched 1.0-1.5 s, and gunfire heard more than 40 m away
+    -- isn't turned to at all; then the order (the objective, at a run when Steering allows) takes over again.
+    if combat.lastSeenTimer > 0 and combat.lastSeen and not bot.cover.active
+        and objectivePushGoal(bot, me.team, me.feet) then
+        if combat.watchCap < 0 then
+            local justLost = combat.lostTargetAt ~= nil and Clock.now - combat.lostTargetAt < 0.05
+            local heardFar = not justLost
+                and math.sqrt((combat.lastSeen.x - me.feet.x) ^ 2 + (combat.lastSeen.z - me.feet.z) ^ 2) > OBJECTIVE_HEARD_MAX
+            combat.watchCap = heardFar and 0.0001 or OBJECTIVE_WATCH_MIN + math.random() * OBJECTIVE_WATCH_SPAN
+            if heardFar then
+                Stats.Add("objectiveFarGunfireIgnored")
+            end
+        end
+        if combat.watchCap > 0 and Clock.now - combat.watchStartedAt >= combat.watchCap then
+            combat.lastSeenTimer = 0
+            combat.watchCap = 0
+            Stats.Add("objectiveWatchesCut")
+        end
     end
     if combat.lastSeenTimer > 0 and combat.lastSeen and watchLastSeen(bot, combat, soldier, me, alive, deltaTime) then
         return "hold"
