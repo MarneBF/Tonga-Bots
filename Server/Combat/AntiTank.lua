@@ -1083,29 +1083,53 @@ function AntiTank.Update(bot, soldier, combat, me, deltaTime)
     if not s.mine and not reviving and beaconSlot and s.beaconCooldown <= 0 and not combat.targetVisible
         and Weapon.SlotRounds(soldier, beaconSlot) > 0 then
         s.beaconCooldown = 5
-        -- The nearest live objective: an MCOM in plant modes, else a capturable flag (not an HQ base).
-        local nearest = 1e9
-        local function consider(p)
-            nearest = math.min(nearest, math.sqrt((p.x - me.feet.x) ^ 2 + (p.z - me.feet.z) ^ 2))
+        -- Prefer flank spots 24-125 m from hostile/contested objectives instead of dropping beacons on calm home flags.
+        local nearestAny, nearestHostile = 1e9, 1e9
+        local hasHostile = false
+        local function consider(p, hostile)
+            local d = math.sqrt((p.x - me.feet.x) ^ 2 + (p.z - me.feet.z) ^ 2)
+            if d < nearestAny then
+                nearestAny = d
+            end
+            if hostile then
+                hasHostile = true
+                if d < nearestHostile then
+                    nearestHostile = d
+                end
+            end
         end
         if GameMode.HasPlantObjectives() then
             for _, m in ipairs(Mcoms.List()) do
                 if m.enabled and not m.destroyed then
-                    consider(m.position)
+                    consider(m.position, m.ownerTeam ~= team or Mcoms.IsArmed(m, team))
                 end
             end
         else
             for _, p in ipairs(Points.List()) do
                 if Points.IsCapturable(p) and not Points.IsBase(p) then
-                    consider(p.position)
+                    local hostile = not Points.Secured(p, team) or p.contested or Points.Threatened(p, team)
+                    consider(p.position, hostile)
                 end
             end
         end
+        local enemyTooClose = false
+        for _, e in ipairs(Perception.Alive()) do
+            if e.team ~= team and (e.team == 1 or e.team == 2) and e.feet then
+                local dx, dz = e.feet.x - me.feet.x, e.feet.z - me.feet.z
+                if dx * dx + dz * dz < 20.0 * 20.0 then
+                    enemyTooClose = true
+                    break
+                end
+            end
+        end
+        local targetDist = hasHostile and nearestHostile or nearestAny
+        local minDist = hasHostile and 24.0 or 25.0
+        local maxDist = hasHostile and 125.0 or 95.0
         -- (Our policy, not a game rule: no beacon within 13 m of any team's beacon - placements fail near one - or near
         -- an own spawn.)
         local crowded = Vehicles.BeaconNear(nil, me.feet, 13) or BotSpawner.NearOwnSpawn(bot.player.teamId, me.feet, 25)
-        if nearest >= 20 and nearest <= 120 and not crowded and not Vehicles.BeaconOf(bot.player) then
-            s.mine = { slot = beaconSlot, beacon = true, mcomDistance = nearest, elapsed = 0.0,
+        if targetDist >= minDist and targetDist <= maxDist and not enemyTooClose and not crowded and not Vehicles.BeaconOf(bot.player) then
+            s.mine = { slot = beaconSlot, beacon = true, mcomDistance = targetDist, elapsed = 0.0,
                 countBefore = Weapon.SlotRounds(soldier, beaconSlot) }
             Stats.Add("beaconPlacements")
         end

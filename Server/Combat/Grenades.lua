@@ -11,6 +11,83 @@ local Weapon = require('Weapon')
 
 local Grenades = {}
 
+local recentSmokes = {} -- teamId -> { { x, z, at }, ... } spatial throttle preventing overlapping smoke walls
+local teamSmokeAt = { -1e9, -1e9 }
+local TEAM_SMOKE_MIN_GAP = 12.0
+local SMOKE_SPATIAL_TTL = 30.0
+local SMOKE_SPATIAL_RADIUS_SQ = 32.0 * 32.0
+local URGENT_SMOKE_TTL = 10.0
+local URGENT_SMOKE_RADIUS_SQ = 18.0 * 18.0
+
+function Grenades.Reset()
+    recentSmokes = {}
+    teamSmokeAt = { -1e9, -1e9 }
+end
+
+local function isAreaAlreadySmoked(point)
+    local ok, volumes = pcall(function() return SmokeManager:GetVolumes() end)
+    if ok and volumes then
+        for _, v in ipairs(volumes) do
+            local p = v.position
+            if p then
+                local r = (v.radius or 5.5) + 3.0
+                local dx, dz = point.x - p.x, point.z - p.z
+                if dx * dx + dz * dz <= r * r then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+local function recentSmokeNear(team, point, ttl, radiusSq)
+    local list = team and recentSmokes[team]
+    if not list then
+        return false
+    end
+    local now = Clock.now
+    for i = #list, 1, -1 do
+        local s = list[i]
+        if now - s.at > SMOKE_SPATIAL_TTL then
+            table.remove(list, i)
+        elseif now - s.at <= ttl then
+            local dx, dz = point.x - s.x, point.z - s.z
+            if dx * dx + dz * dz <= radiusSq then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function recordSmoke(team, point)
+    if not team or not point then
+        return
+    end
+    teamSmokeAt[team] = Clock.now
+    local list = recentSmokes[team]
+    if not list then
+        list = {}
+        recentSmokes[team] = list
+    end
+    table.insert(list, { x = point.x, z = point.z, at = Clock.now })
+end
+
+-- True when `team` may deploy another smoke at `point` without blanketing an already-smoked zone.
+function Grenades.CanSmokeNear(team, point, urgent)
+    if not point or isAreaAlreadySmoked(point) then
+        return false
+    end
+    if urgent then
+        return not recentSmokeNear(team, point, URGENT_SMOKE_TTL, URGENT_SMOKE_RADIUS_SQ)
+    end
+    if team and (Clock.now - (teamSmokeAt[team] or -1e9)) < TEAM_SMOKE_MIN_GAP then
+        return false
+    end
+    return not recentSmokeNear(team, point, SMOKE_SPATIAL_TTL, SMOKE_SPATIAL_RADIUS_SQ)
+end
+
 local GRENADE_SLOT = 6
 local LAUNCHER_SLOT = 5      -- the medic's smoke rifle-grenade launcher (U_Launcher_AntiPersonnel_Rifle_Smoke)
 local THROW_WINDOW = 0.8
@@ -383,15 +460,16 @@ function Grenades.SmokeAt(bot, soldier, point, why)
         return false
     end
     if source == "launcher" then
-        bot.grenades.smokeCooldown = 30
+        bot.grenades.smokeCooldown = 36
     end
+    recordSmoke(bot.player and bot.player.teamId, point)
     startSmoke(bot, soldier, point, source)
     Log.Limited("smoke use", string.format("%s %s - %s", bot.name, source == "launcher" and "firing its smoke launcher" or "throwing smoke", why))
     return true
 end
 
 -- Smoke cover: an enemy seen lately and pinned down (suppression over 0.7) or reviving within 20 m - smoke half way
--- toward the enemy (8 m at most). 30 s between smokes. True when one started.
+-- toward the enemy (8 m at most). Throttled per-team and spatially so fights stay readable. True when one started.
 function Grenades.TrySmoke(bot, soldier, combat, me)
     local state = bot.grenades
     if state.timer > 0 or state.smokeCooldown > 0 or not combat.lastSeen or combat.lastSeenTimer <= 0 then
@@ -402,19 +480,24 @@ function Grenades.TrySmoke(bot, soldier, combat, me)
     if combat.suppression <= 0.7 and not reviving then
         return false
     end
-    -- The smoke grenade first (a throw: its cooldown and the revive rule apply), else the launcher; 30 s either way.
+    -- The smoke grenade first (a throw: its cooldown and the revive rule apply), else the launcher; 40 s either way.
     local grenade, launcherReady = smokeSources(bot, soldier)
     local source = grenade and "grenade" or launcherReady and "launcher" or nil
     if not source then
         return false
     end
     local launcher = source == "launcher"
-    state.smokeCooldown = 30
     local anchor = reviving and revive.position or me.feet
     local dx, dz = combat.lastSeen.x - anchor.x, combat.lastSeen.z - anchor.z
     local d = math.max(math.sqrt(dx * dx + dz * dz), 1.0)
     local out = math.min(8.0, d * 0.5) / d
     local point = vector.create(anchor.x + dx * out, me.feet.y, anchor.z + dz * out)
+    if not Grenades.CanSmokeNear(me.team, point, reviving) then
+        state.smokeCooldown = 10
+        return false
+    end
+    state.smokeCooldown = 40
+    recordSmoke(me.team, point)
     startSmoke(bot, soldier, point, source)
     Log.Limited("smoke use", string.format("%s %s - %s (suppression %.2f), %.0f m out toward the enemy", bot.name,
         launcher and "firing its smoke launcher" or "throwing smoke", reviving and "covering a revive" or "pinned down",
