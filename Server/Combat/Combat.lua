@@ -141,7 +141,32 @@ local function newState()
         rushPush = false,
         rushPushTarget = nil,
         rushPushObjective = nil,
+        audioGear = "stereo",
+        pingSec = 0.055,
+        rearStepRange = 5.2,
+        rearStealthRange = 2.2,
+        rearGunRange = 17.0,
+        rearHitDelay = 0.50,
+        rearAngleErr = 0.54,
+        rearTurnMult = 0.72,
+        delayedHit = nil,
+        rearSearchUntil = 0.0,
+        rearReactPending = nil,
+        rearHitCount = 0,
+        rearHitAt = -1e9,
     }
+end
+
+local function applyAudioProfile(bot, combat)
+    local a = bot.audio
+    combat.audioGear = a and a.gear or "stereo"
+    combat.pingSec = a and a.pingSec or 0.055
+    combat.rearStepRange = a and a.rearStepRange or 5.2
+    combat.rearStealthRange = a and a.rearStealthRange or 2.2
+    combat.rearGunRange = a and a.rearGunRange or 17.0
+    combat.rearHitDelay = a and a.rearHitDelay or 0.50
+    combat.rearAngleErr = a and a.rearAngleErr or 0.54
+    combat.rearTurnMult = a and a.rearTurnMult or 0.72
 end
 
 -- A new soldier: reset all per-life combat state, timers and targets; only cross-life cooldowns (grenade / rocket /
@@ -150,6 +175,7 @@ function Combat.Reset(bot)
     local combat = bot.combat
     if not combat then
         bot.combat = newState()
+        applyAudioProfile(bot, bot.combat)
         bot.cover = Cover.NewState()
         bot.grenades = Grenades.NewState()
         bot.antiTank = AntiTank.NewState()
@@ -180,6 +206,12 @@ function Combat.Reset(bot)
     combat.closingIn, combat.flagPush = false, false
     combat.rushPush, combat.rushPushTarget, combat.rushPushObjective = false, nil, nil
     combat.pendingHits = {} -- (the old soldier's)
+    combat.delayedHit = nil
+    combat.rearSearchUntil = 0.0
+    combat.rearReactPending = nil
+    combat.rearHitCount = 0
+    combat.rearHitAt = -1e9
+    applyAudioProfile(bot, combat)
     combat.humanHit = nil
     -- A new life isn't behind the old one's cover.
     bot.cover.active, bot.cover.cooldown = false, 0.0
@@ -484,11 +516,16 @@ local function watchLastSeen(bot, combat, soldier, me, alive, deltaTime)
     if not facing then
         return false
     end
+    local searchingRear = (combat.rearSearchUntil or 0.0) > Clock.now
     local move, action = bot.move, bot.action
-    move.forward = (distance > 6 and facing > 0.7) and 0.4 or 0
+    if searchingRear then
+        move.forward = facing > 0.65 and 0.25 or 0
+    else
+        move.forward = (distance > 6 and facing > 0.7) and 0.4 or 0
+    end
     Stats.Add("lastSeenTicks")
     local justLost = combat.lostTargetId ~= nil and Clock.now - combat.lostTargetAt < 1.2
-    if not justLost then
+    if searchingRear or not justLost then
         combat.suppressFireTime = 0
         return true
     end

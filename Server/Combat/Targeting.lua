@@ -21,14 +21,53 @@ local headSample = 0 -- (the sightHeadOnly sample count)
 local ENGAGE_RANGE = 100.0     -- metres
 local ATTACKER_RANGE = 150.0   -- ... for the one shooting at this bot
 local VIEW_CONE_COS = 0.5      -- 120 degree field of view for noticing enemies
-local ALWAYS_NOTICE_RANGE = 8.0 -- any direction this close (footsteps, peripheral)
-local HEARING_RANGE = 50.0     -- gunfire heard toward the bot's goal; 30 m any way
+local THROUGH_COVER_MAX_RANGE = 22.0 -- m max range to return fire through foliage/fences
+local HEARING_RANGE = 50.0     -- frontal gunfire heard toward the bot's goal; 30 m in front hemisphere
 local SIGHT_GRACE = 0.6        -- seen again this soon after losing sight: still engaged
 local CARRIER_PRIORITY = 35.0  -- Airborne: the bomb carrier counts this many metres nearer, and is noticed twice as fast
 
--- Damage taken since last tick: adds suppression, records the attacker, and if it isn't the visible target, makes its
--- position the last-seen spot so the bot turns to the fire.
+-- Builds an imprecise directional search point by rotating the vector toward `targetPos` horizontally by a Gaussian
+-- angular error `errRad` (headset audio localization vs wide speaker/red-damage-arc searching).
+local function makeBearingSpot(feet, targetPos, errRad)
+    local dx, dz = targetPos.x - feet.x, targetPos.z - feet.z
+    local dist = math.max(math.sqrt(dx * dx + dz * dz), 4.0)
+    local angle = math.atan2(dz, dx) + math.clamp(Aiming.Normal(errRad), -1.55, 1.55)
+    local r = math.clamp(dist, 4.0, 80.0)
+    return vector.create(feet.x + math.cos(angle) * r, targetPos.y, feet.z + math.sin(angle) * r)
+end
+
+-- Damage taken since last tick: adds suppression, applies simulated ~55 ms ping + headset/speaker rear-hit reaction
+-- delay (speaker bots rely on the on-screen red damage arc and turn slowly toward a rough angle to visually search).
 function Targeting.TakeHits(bot, combat, alive, me)
+    local dh = combat.delayedHit
+    if dh and Clock.now >= dh.readyAt then
+        combat.delayedHit = nil
+        combat.attackerId = dh.attackerId
+        combat.attackerTimer = 5.0
+        if dh.spot and not (combat.targetVisible and combat.targetId == dh.attackerId) then
+            combat.lastSeen = dh.spot
+            combat.lastSeenTimer = math.max(combat.lastSeenTimer, dh.fromRear and 3.4 or 3.0)
+            if dh.fromRear then
+                local gear = combat.audioGear or "stereo"
+                combat.rearSearchUntil = Clock.now + (gear == "speaker" and 2.5 or (gear == "stereo" and 1.8 or 1.15))
+            end
+            Stats.Add("unseenHitReactions")
+            Log.Limited("unseen hit", string.format("%s (%s) hit from %s %.1f m away (%.0f damage) - turning to search",
+                bot.name, tostring(combat.audioGear), dh.fromRear and "behind" or "front", dh.dist, dh.damage))
+        end
+    end
+    local rr = combat.rearReactPending
+    if rr and Clock.now >= rr.readyAt then
+        combat.rearReactPending = nil
+        local rushState = bot.objective and bot.objective.rush
+        local holding = rushState ~= nil and (rushState.hold or 0) > 0 and Clock.now - (rushState.holdAt or -1e9) <= 0.5
+        if not combat.targetVisible and combat.lastSeenTimer <= 0.6 and not holding and not bot.revive then
+            combat.lastSeen = rr.spot
+            combat.lastSeenTimer = math.max(combat.lastSeenTimer, rr.hold)
+            combat.rearSearchUntil = math.max(combat.rearSearchUntil or 0.0, Clock.now + rr.searchDur)
+            Stats.Add(rr.stat)
+        end
+    end
     -- Suppression once for all the damage since the last think; per event, shotgun pellets alone gave full suppression.
     if #combat.pendingHits > 0 then
         local total = 0
@@ -44,15 +83,59 @@ function Targeting.TakeHits(bot, combat, alive, me)
             if attacker and attacker.team == me.team then
                 continue
             end
-            combat.attackerId = hit.attackerId
-            combat.attackerTimer = 5.0
-            if not (combat.targetVisible and combat.targetId == hit.attackerId) and attacker then
-                combat.lastSeen = attacker.position
-                combat.lastSeenTimer = math.max(combat.lastSeenTimer, 3.0)
-                Stats.Add("unseenHitReactions")
+            local spot, dist, fromRear = nil, 0.0, false
+            if attacker and not (combat.targetVisible and combat.targetId == hit.attackerId) then
                 local p = attacker.position
-                Log.Limited("unseen hit", string.format("%s hit by an enemy it can't see %.1f m away (%.0f damage) - turning toward the fire",
-                    bot.name, math.sqrt((p.x - me.feet.x) ^ 2 + (p.z - me.feet.z) ^ 2), hit.damage))
+                local hx, hz = p.x - me.feet.x, p.z - me.feet.z
+                dist = math.sqrt(hx * hx + hz * hz)
+                local cosAngle = dist > 1e-3 and (me.fwdX * hx + me.fwdZ * hz) / dist or 1.0
+                fromRear = dist > 1.0 and cosAngle <= VIEW_CONE_COS
+                if fromRear then
+                    if Clock.now - (combat.rearHitAt or -1e9) <= 2.2 then
+                        combat.rearHitCount = (combat.rearHitCount or 0) + 1
+                    else
+                        combat.rearHitCount = 1
+                    end
+                    combat.rearHitAt = Clock.now
+                    local errRad = (combat.rearAngleErr or 0.54) * (combat.rearHitCount >= 2 and 0.62 or 1.0)
+                    spot = makeBearingSpot(me.feet, p, errRad)
+                else
+                    local scatter = dist > 18.0 and math.min(3.5, dist * 0.08) or 0.0
+                    spot = scatter > 0
+                        and vector.create(p.x + Aiming.Normal(scatter), p.y, p.z + Aiming.Normal(scatter))
+                        or p
+                end
+            end
+            local pingSec = combat.pingSec or 0.055
+            if fromRear then
+                local existing = combat.delayedHit
+                if existing and existing.fromRear and existing.attackerId == hit.attackerId and Clock.now < existing.readyAt then
+                    existing.spot = spot or existing.spot
+                    existing.damage = existing.damage + hit.damage
+                    existing.readyAt = math.max(Clock.now + pingSec, existing.readyAt - 0.10)
+                else
+                    local reactDelay = (combat.rearHitDelay or 0.50) * (0.82 + math.random() * 0.36)
+                    if (combat.rearHitCount or 1) >= 2 then
+                        reactDelay *= 0.58
+                    end
+                    combat.delayedHit = {
+                        attackerId = hit.attackerId,
+                        spot = spot,
+                        dist = dist,
+                        damage = hit.damage,
+                        fromRear = true,
+                        readyAt = Clock.now + pingSec + reactDelay,
+                    }
+                end
+            else
+                combat.delayedHit = {
+                    attackerId = hit.attackerId,
+                    spot = spot,
+                    dist = dist,
+                    damage = hit.damage,
+                    fromRear = false,
+                    readyAt = Clock.now + pingSec,
+                }
             end
         end
     end
@@ -86,6 +169,11 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
     local feet, fwdX, fwdZ = me.feet, me.fwdX, me.fwdZ
     local bestAny, bestAnyDistance = nil, math.huge
     local heard, heardDistance = nil, math.huge
+    local rearCue, rearCueScore = nil, math.huge
+    local audioGear = combat.audioGear or "stereo"
+    local rearStepRange = combat.rearStepRange or 5.2
+    local rearStealthRange = combat.rearStealthRange or 2.2
+    local rearGunRange = combat.rearGunRange or 17.0
     local plantMode = GameMode.HasPlantObjectives()
     local airborne = GameMode.IsAirborne()
     local candidates = {}
@@ -108,18 +196,37 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
         local isCurrent = soldier.id == combat.targetId and combat.targetVisible
         local cosAngle = horizontalTo > 1e-3 and (fwdX * hx + fwdZ * hz) / horizontalTo or 1
         local inCone = cosAngle > VIEW_CONE_COS
-        -- Gunfire heard: within 30 m any way, 50 m toward the bot's goal. No 50 m in Rush: bots heading to the MCOM
-        -- turned to gunfire constantly and stopped to watch.
-        local towardObjective = false
-        if objective and horizontalTo > 1e-3 and not plantMode then
-            local ox, oz = objective.x - feet.x, objective.z - feet.z
-            towardObjective = hx * ox + hz * oz > 0.5 * horizontalTo * math.max(math.sqrt(ox * ox + oz * oz), 1e-3)
-        end
-        if soldier.firing and horizontalTo < (towardObjective and HEARING_RANGE or 30) and horizontalTo < heardDistance then
-            heard, heardDistance = soldier, horizontalTo
-        end
-        if not inCone and horizontalTo > ALWAYS_NOTICE_RANGE and not isAttacker and not isCurrent then
-            continue
+        if inCone then
+            -- Frontal gunfire heard: within 30 m in front hemisphere, 50 m toward the bot's goal.
+            local towardObjective = false
+            if objective and horizontalTo > 1e-3 and not plantMode then
+                local ox, oz = objective.x - feet.x, objective.z - feet.z
+                towardObjective = hx * ox + hz * oz > 0.5 * horizontalTo * math.max(math.sqrt(ox * ox + oz * oz), 1e-3)
+            end
+            if soldier.firing and horizontalTo < (towardObjective and HEARING_RANGE or 30) and horizontalTo < heardDistance then
+                heard, heardDistance = soldier, horizontalTo
+            end
+        else
+            -- Rear-flank awareness outside 120 deg front FOV: no instant back-of-head target locks.
+            -- Queue delayed headset/stereo/speaker audio cues so bots must turn and visually acquire flankers.
+            local stealthPose = Perception.IsProne(soldier.pose) or soldier.pose == CharacterPoseType.CharacterPoseType_Crouch or soldier.pose == 1
+            local stepLimit = (not stealthPose or soldier.firing) and rearStepRange or rearStealthRange
+            if horizontalTo <= stepLimit then
+                local sc = horizontalTo - 30.0
+                if sc < rearCueScore then
+                    rearCueScore = sc
+                    rearCue = { soldier = soldier, dist = horizontalTo, kind = "step" }
+                end
+            elseif soldier.firing and horizontalTo <= rearGunRange then
+                if horizontalTo < rearCueScore then
+                    rearCueScore = horizontalTo
+                    rearCue = { soldier = soldier, dist = horizontalTo, kind = "gun" }
+                end
+            end
+            -- Only keep an already-engaged close opponent (<= 14 m) who strafed slightly past the FOV edge.
+            if not (isCurrent and horizontalTo <= 14.0) then
+                continue
+            end
         end
         -- Score in metres: distance, plus turn needed (up to +30 m behind), minus bonuses for the attacker, the current
         -- target, and an enemy facing this bot (10 m, 20 m if also firing).
@@ -168,9 +275,9 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
                     break
                 end
             end
-            -- The attacker behind foliage or a fence: shoot back if bullets get through, but never through smoke.
+            -- The attacker behind foliage or a fence: return fire only at close muzzle-flash range (< 22 m), never through smoke.
             local attacker = combat.attackerTimer > 0 and soldier.id == combat.attackerId
-            if not attacker or Perception.IsSmokeBetween(me.eye, chest)
+            if not attacker or candidate.distance >= THROUGH_COVER_MAX_RANGE or Perception.IsSmokeBetween(me.eye, chest)
                 or Perception.TraceLineOfFire(me.eye, chest, alive, me.id, me.team, soldier.id) ~= "none" then
                 continue
             end
@@ -205,7 +312,7 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
             entry.at = Clock.now
             combat.noticeId = soldier.id
             combat.noticeProgress = entry.progress
-            local need = 0.1 + best.distance * 0.008
+            local need = 0.1 + best.distance * 0.008 + (combat.pingSec or 0.055)
             if Perception.IsProne(soldier.pose) then
                 need *= 2
             end
@@ -213,7 +320,11 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
                 need *= 1.5
             end
             if combat.attackerTimer > 0 and soldier.id == combat.attackerId then
-                need *= 0.3
+                if (combat.rearSearchUntil or 0.0) > Clock.now then
+                    need *= (audioGear == "headset" and 0.52 or (audioGear == "stereo" and 0.78 or 1.08))
+                else
+                    need *= 0.35
+                end
             end
             -- Plant / defuse modes: a defender near its armed objective expects guards there; one within 15 m of it is noticed twice as fast.
             if plantMode then
@@ -278,10 +389,52 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
         end
         -- (Nor for a bot sent to revive: with constant gunfire it would never get there.)
         if heard and combat.lastSeenTimer <= 0.5 and not holding and not bot.revive then
-            combat.lastSeen = heard.position
+            local hp = heard.position
+            combat.lastSeen = vector.create(hp.x + Aiming.Normal(2.0), hp.y, hp.z + Aiming.Normal(2.0))
             combat.lastSeenTimer = 2.0 + math.random()
             Stats.Add("heardShots")
             Log.Limited("heard", string.format("%s heard gunfire %.1f m away (out of sight) - turning toward it", bot.name, heardDistance))
+        elseif rearCue and not combat.rearReactPending and combat.lastSeenTimer <= 0.5
+            and not holding and not bot.revive then
+            local pass = true
+            local delay, errScale, hold, searchDur, stat = 0.45, 1.0, 1.6, 1.3, "heardShots"
+            if rearCue.kind == "step" then
+                stat = "heardFootsteps"
+                if audioGear == "headset" then
+                    delay = 0.26 + math.random() * 0.24
+                    errScale, hold, searchDur = 0.85, 1.6, 1.25
+                elseif audioGear == "stereo" then
+                    pass = math.random() < 0.70
+                    delay = 0.48 + math.random() * 0.34
+                    errScale, hold, searchDur = 1.0, 1.5, 1.6
+                else
+                    delay = 0.55 + math.random() * 0.35
+                    errScale, hold, searchDur = 1.1, 1.4, 2.0
+                end
+            else
+                if audioGear == "headset" then
+                    delay = 0.28 + math.random() * 0.30
+                    errScale, hold, searchDur = 1.05, 1.7, 1.3
+                elseif audioGear == "stereo" then
+                    pass = math.random() < 0.55
+                    delay = 0.62 + math.random() * 0.42
+                    errScale, hold, searchDur = 1.15, 1.6, 1.75
+                else
+                    pass = math.random() < 0.24
+                    delay = 1.05 + math.random() * 0.72
+                    errScale, hold, searchDur = 1.35, 1.5, 2.3
+                end
+            end
+            if pass then
+                local errRad = (combat.rearAngleErr or 0.54) * errScale
+                combat.rearReactPending = {
+                    spot = makeBearingSpot(feet, rearCue.soldier.position, errRad),
+                    readyAt = Clock.now + (combat.pingSec or 0.055) + delay,
+                    hold = hold,
+                    searchDur = searchDur,
+                    stat = stat,
+                }
+            end
         end
     end
     -- Keep DrawShotError's settle/burst-scaled aim error while actively engaged on the current target.
