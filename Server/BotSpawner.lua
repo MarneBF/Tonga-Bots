@@ -73,8 +73,10 @@ local FRONTLINE_SPAWN_METRIC_DIST = 140.0 -- m: max distance from an active obje
 local FRONTLINE_MATE_SPREAD = 25.0 -- m: distance band for choosing randomly among the two frontmost teammate candidates
 local FRONTLINE_FLAG_WEIGHT_FLOOR = 60.0 -- m: distance floor for inverse-distance weighted random across safe flags
 local FRONTLINE_FLAG_SELF_FALLBACK = 400.0 -- m: fallback distance when a flag's only frontline target is itself
-local TEAMMATE_ENEMY_CLEARANCE = 20.0 -- m: min horizontal distance from living enemies for non-squad teammate spawns
-local FLAG_NEAR_ENEMY_CLEARANCE = 40.0 -- m: min enemy clearance from a flag before falling back to manual nearFlag placement
+local TEAMMATE_ENEMY_CLEARANCE = 24.0 -- m: min horizontal distance from living enemies for teammate spawns
+local SQUAD_SPAWN_ENEMY_CLEARANCE = 24.0 -- m: never materialize a squad-spawned bot within 24 m of an enemy
+local SPAWN_LOS_CLEARANCE = 58.0 -- m: never pop a bot into thin air within an enemy's clear line of sight
+local FLAG_NEAR_ENEMY_CLEARANCE = 55.0 -- m: min enemy clearance from a flag before falling back to manual nearFlag placement
 local NEAR_FLAG_SNAP_TOLERANCE = 2.0 -- m: max horizontal navmesh snap drift around a flag during nearFlag placement
 local MCOM_DEDUP_DIST = 4.0 -- m: merge co-located ARM/DEFUSE MCOM interactions into one objective
 local MAX_MATE_TRIES = 3 -- max teammate candidates probed per besideTeammate call
@@ -758,8 +760,34 @@ local function isFlagStillEligible(flag, teamId)
     return true
 end
 
--- Manual nearFlag placement is skipped if the flag is contested, threatened, or has any enemy within 40 m so a
--- refused native spawn does not drop a bot 4-14 m from an attacker capturing the flag.
+-- True when a living enemy (human within 65 m or bot within 45 m) is facing `position` with clear line of sight,
+-- preventing bots from materializing directly in front of an enemy player.
+local function hasEnemyLineOfSight(position, teamId, maxRange)
+    local spotChest = vector.create(position.x, position.y + 1.35, position.z)
+    for _, e in ipairs(Perception.Alive()) do
+        if e.team ~= teamId and (e.team == 1 or e.team == 2) and e.position then
+            local isHuman = e.player and e.player.isValid and e.player.onlineId ~= 0
+            local cap = isHuman and math.max(maxRange, 65.0) or math.min(maxRange, 45.0)
+            local dx = position.x - e.position.x
+            local dz = position.z - e.position.z
+            local dSq = dx * dx + dz * dz
+            if dSq <= cap * cap then
+                local d = math.max(math.sqrt(dSq), 1e-3)
+                local cosAngle = (e.fwdX * dx + e.fwdZ * dz) / d
+                if d <= 26.0 or cosAngle > 0.15 then
+                    local eye = e.eye or vector.create(e.position.x, e.position.y + Perception.EyeHeight(e.pose), e.position.z)
+                    if not Perception.IsSightBlocked(eye, spotChest) then
+                        return true
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+
+-- Manual nearFlag placement is skipped if the flag is contested, threatened, or has any enemy within 55 m (or with
+-- clear line of sight) so a refused native spawn does not pop a bot into view of an attacker.
 local function isFlagSafeForNearSpawn(flag, teamId)
     if not isFlagStillEligible(flag, teamId) then
         return false
@@ -773,7 +801,8 @@ local function isFlagSafeForNearSpawn(flag, teamId)
             return false
         end
     end
-    if flag.position and hasNearbyEnemy(flag.position, teamId, FLAG_NEAR_ENEMY_CLEARANCE) then
+    if flag.position and (hasNearbyEnemy(flag.position, teamId, FLAG_NEAR_ENEMY_CLEARANCE)
+        or hasEnemyLineOfSight(flag.position, teamId, SPAWN_LOS_CLEARANCE)) then
         return false
     end
     return true
@@ -794,9 +823,10 @@ local function besideTeammate(player, squadOnly, atArmed, ashoreOnly, targets, m
     local mates = {}
     local candidates = squadOnly and PlayerManager:GetPlayersBySquad(player.teamId, player.squadId)
         or PlayerManager:GetPlayersByTeam(player.teamId)
+    local effClearance = enemyClearance or (squadOnly and not atArmed and SQUAD_SPAWN_ENEMY_CLEARANCE or nil)
     for _, mate in ipairs(candidates) do
-        -- Living teammate on foot inside the combat area, not in combat (game's own 5 s rule; never block
-        -- enemy-flag / proximity spawns, which starved Breakthrough/Frontlines attackers).
+        -- Living teammate on foot inside the combat area, not in combat (game's own 5 s rule + enemy proximity check
+        -- so squad spawns do not materialize directly beside a flanking enemy).
         if mate ~= player and not (triedMates and triedMates[mate.id])
             and mate.soldier and mate.soldier.isAlive and not mate.inVehicle then
             local at = mate.soldier.worldTransform and mate.soldier.worldTransform.trans
@@ -806,8 +836,8 @@ local function besideTeammate(player, squadOnly, atArmed, ashoreOnly, targets, m
                 Stats.Add("squadSpawnSkippedInCombat")
             elseif ashoreOnly and not ashore(at, ashoreOnly) then
                 -- Skip teammates still on ship decks when deploying ashore.
-            elseif enemyClearance and hasNearbyEnemy(at, player.teamId, enemyClearance) then
-                -- Keep non-squad frontline reinforcements clear of immediate enemy contact.
+            elseif effClearance and hasNearbyEnemy(at, player.teamId, effClearance) then
+                Stats.Add("squadSpawnSkippedEnemyNear")
             else
                 table.insert(mates, mate)
             end
@@ -908,7 +938,7 @@ local function besideTeammate(player, squadOnly, atArmed, ashoreOnly, targets, m
                     crowded = crowded or (p.x - x) ^ 2 + (p.z - z) ^ 2 < 1.2 * 1.2
                 end
                 if not crowded
-                    and spotPrecheckAllowed(vector.create(x, at.y, z), player.teamId, ashoreOnly, enemyClearance, targets, maxFrontDist) then
+                    and spotPrecheckAllowed(vector.create(x, at.y, z), player.teamId, ashoreOnly, effClearance, targets, maxFrontDist) then
                     local wall = RaycastManager:RaycastHits(OBSTACLE_FLAGS, chest, vector.create(x, at.y + 1.3, z), SEGMENT_REACH)
                     local groundHit = wall == false
                         and RaycastManager:Raycast(vector.create(x, at.y + 1.3, z), vector.create(x, at.y - 2.0, z), OBSTACLE_FLAGS, SEGMENT_REACH)
@@ -920,6 +950,7 @@ local function besideTeammate(player, squadOnly, atArmed, ashoreOnly, targets, m
                         local spawnY = math.max(spot.y, groundY) + 0.3
                         local candidatePos = vector.create(x, spawnY, z)
                         if spotFinalAllowed(candidatePos, player.teamId, ashoreOnly)
+                            and (atArmed or not hasEnemyLineOfSight(candidatePos, player.teamId, SPAWN_LOS_CLEARANCE))
                             and RaycastManager:RaycastHits(OBSTACLE_FLAGS, candidatePos, vector.create(x, spawnY + 1.8, z), PROBE_REACH) == false then
                             -- Always place above both the physical ground hit and navmesh (never use stale mate at.y on slopes/stairs).
                             transform.trans = candidatePos
@@ -1312,16 +1343,8 @@ local function spawnTransform(bot)
             end
         end
     end
-    -- Safe teammate fallback in flag modes when flag spawn was skipped or unavailable (not gated on SquadSpawnChance).
-    if not firstSectorDefender and #flags > 0 then
-        local transform, mate = besideTeammate(player, false, nil, nil, personalTargets, nil, TEAMMATE_ENEMY_CLEARANCE,
-            triedMates, probeBudget)
-        if transform then
-            Stats.Add("spawnsOnTeammate")
-            return transform, "beside teammate " .. tostring(mate), false,
-                { enemyClearance = TEAMMATE_ENEMY_CLEARANCE, orderTarget = hasOrderTarget }, personalTargets
-        end
-    end
+    -- No non-squad random teammate fallback: players deploy on native captured flags or HQ spawn points
+    -- and advance to the frontline rather than materializing beside non-squad teammates.
     -- No capture point gives the team a spot: the level's own team spawners (modes that spawn without flags).
     local teamSpawn = false
     if #points == 0 then
