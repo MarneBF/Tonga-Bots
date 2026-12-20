@@ -183,6 +183,7 @@ function Combat.Reset(bot)
     combat.humanHit = nil
     -- A new life isn't behind the old one's cover.
     bot.cover.active, bot.cover.cooldown = false, 0.0
+    Cover.Release(bot)
     bot.wireBackoff = nil
     Melee.Reset(bot)
     -- The grenade and launcher are the new loadout's; the shared 15-25 s throw cooldown is kept.

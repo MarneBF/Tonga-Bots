@@ -2,15 +2,69 @@
 -- front of it and peeks over it (waist-high) or side-steps round it (a corner), ducking to reload or when pressed.
 -- Done when pushed 2 m off it or after 15 s.
 
+local Clock = require('../Clock')
 local Log = require('../Log')
 local Stats = require('../Stats')
 local Aiming = require('Aiming')
 local Perception = require('Perception')
 local Steering = require('../Movement/Steering')
+local LocalNav = require('../Movement/LocalNav')
 local Water = require('../Movement/Water')
 local Rush = require('../Objectives/Rush')
 
 local Cover = {}
+
+-- Exclusive teammate cover reservations: prevents 3-5 bots from stacking onto the same corner or doorway cover spot.
+local COVER_CLAIM_RADIUS_SQ = 3.6 * 3.6
+local COVER_CLAIM_TTL = 22.0
+local COVER_CROWD_RADIUS = 4.5
+local COVER_CROWD_MAX = 1.25
+local coverClaims = {} -- botId -> { team, x, y, z, expiresAt }
+
+function Cover.Reset()
+    coverClaims = {}
+end
+
+function Cover.Release(bot)
+    if bot and bot.player then
+        coverClaims[bot.player.id] = nil
+    end
+end
+
+local function claimSpot(bot, spot)
+    if not bot or not bot.player or not spot then
+        return
+    end
+    coverClaims[bot.player.id] = {
+        team = bot.player.teamId,
+        x = spot.x,
+        y = spot.y,
+        z = spot.z,
+        expiresAt = Clock.now + COVER_CLAIM_TTL,
+    }
+end
+
+local function isSpotClaimedOrCrowded(bot, spot)
+    local player = bot and bot.player
+    if not player then
+        return false
+    end
+    local myId, team, now = player.id, player.teamId, Clock.now
+    for id, cl in pairs(coverClaims) do
+        if now >= cl.expiresAt then
+            coverClaims[id] = nil
+        elseif id ~= myId and cl.team == team and math.abs(cl.y - spot.y) <= 2.2 then
+            local dx, dz = cl.x - spot.x, cl.z - spot.z
+            if dx * dx + dz * dz < COVER_CLAIM_RADIUS_SQ then
+                return true
+            end
+        end
+    end
+    if LocalNav.CrowdHeat(team, spot.x, spot.z, COVER_CROWD_RADIUS, myId) >= COVER_CROWD_MAX then
+        return true
+    end
+    return false
+end
 
 -- (Steering.lua's obstacle flags: static geometry and props, not soldiers, water or ragdolls)
 local FLAGS = bit32.bor(RayCastFlags.CheckDetailMesh, RayCastFlags.DontCheckWater, RayCastFlags.DontCheckRagdoll,
@@ -45,7 +99,7 @@ local DEDUP_DIST_SQ = 1.10 * 1.10
 -- Candidates: 0.7 m behind what waist-high rays in 12 enemy-aligned directions hit within 8 m, interleaved nearest-first
 -- with a balanced 4-radius enemy-relative ring, spatially deduplicated and capped at MAX_RAY_EVALS on-mesh checks.
 -- Returns spot, sideX, sideZ (unit side-step round a corner; 0, 0 for waist-high cover), or nil.
-local function find(feet, enemyChest)
+local function find(bot, feet, enemyChest)
     local x, y, z = feet.x, feet.y, feet.z
     local ex, ez = enemyChest.x - x, enemyChest.z - z
     local el = math.max(math.sqrt(ex * ex + ez * ez), 1e-3)
@@ -106,6 +160,8 @@ local function find(feet, enemyChest)
                 if not spot or math.abs(spot.y - y) > 1.2 or (spot.x - c.x) ^ 2 + (spot.z - c.z) ^ 2 > 1.0
                     or Water.IsDeep(spot) then
                     Stats.Add("coverRejectOffMesh")
+                elseif isSpotClaimedOrCrowded(bot, spot) then
+                    Stats.Add("coverRejectCrowded")
                 else
                     rayCount += 1
                     local sx, sy, sz = enemyChest.x - spot.x, enemyChest.y - (spot.y + 1.0), enemyChest.z - spot.z
@@ -195,7 +251,7 @@ function Cover.Update(bot, combat, transform, target, aim, health, reloading, ar
             Stats.Add("coverEngageSearches")
         end
         local chest = target.position + vector.create(0, Perception.ChestHeight(target.pose), 0)
-        local spot, sideX, sideZ = find(feet, chest)
+        local spot, sideX, sideZ = find(bot, feet, chest)
         if spot then
             Stats.Add("coverFound")
             if sideX ~= 0 or sideZ ~= 0 then
@@ -203,6 +259,7 @@ function Cover.Update(bot, combat, transform, target, aim, health, reloading, ar
             end
             c.active, c.spot, c.sideX, c.sideZ = true, spot, sideX, sideZ
             c.timer, c.stay, c.duck, c.peek = 6.0, 0.0, 0.0, 0.0
+            claimSpot(bot, spot)
         else
             -- Back off slightly longer on open ground with no cover within 8 m to avoid burning rays every 4 s.
             c.cooldown = 6.5
@@ -221,6 +278,7 @@ function Cover.Update(bot, combat, transform, target, aim, health, reloading, ar
         c.timer -= deltaTime
         if c.timer <= 0 then
             c.active = false
+            Cover.Release(bot)
             Rush.StopPushing(bot)
             Stats.Add("coverTimeouts")
         else
@@ -233,6 +291,7 @@ function Cover.Update(bot, combat, transform, target, aim, health, reloading, ar
     end
     if toSpot > 2.0 or c.stay > 15 then
         c.active, c.cooldown = false, 6.0 -- pushed off it, or held long enough
+        Cover.Release(bot)
         return false
     end
     if c.stay <= 0 then
@@ -261,6 +320,7 @@ function Cover.Update(bot, combat, transform, target, aim, health, reloading, ar
         c.peek = 2 + math.random() * 2 -- taken for the fight: another peek while the enemy is in view
     elseif c.peek <= 0 then
         c.active, c.cooldown = false, 6.0
+        Cover.Release(bot)
         return false
     end
     local corner = c.sideX ~= 0 or c.sideZ ~= 0
@@ -278,6 +338,7 @@ function Cover.HoldHidden(bot, combat, transform, me, deltaTime)
     local c = bot.cover
     local feet = transform.trans
     if math.sqrt((c.spot.x - feet.x) ^ 2 + (c.spot.z - feet.z) ^ 2) > 2.0 then
+        Cover.Release(bot)
         return false
     end
     c.stay += deltaTime
@@ -291,12 +352,14 @@ function Cover.HoldHidden(bot, combat, transform, me, deltaTime)
     else
         c.peek -= deltaTime
         if c.peek <= -3 then
+            Cover.Release(bot)
             return false -- up a while and still nothing in view: the fight moved on
         end
     end
     -- Waist-high: crouch while ducked (never on the peek tick); corner cover steps behind the wall instead of crouching.
     bot.wantCrouch = c.duck > 0 and not corner
     if c.stay > 15 then
+        Cover.Release(bot)
         return false
     end
     if combat.lastSeen then
