@@ -17,7 +17,11 @@ full round with only a few friends, or alone.
 
 1. Copy the `Tonga-Bots` folder into your Battlefield V `plugins` folder.
 2. Open `plugins\modlist.txt` and add a line that says `Tonga-Bots`.
-3. Start your TONGA server and join it. The bots arrive a few seconds after the map has loaded for you.
+3. Set **Max Players** in the TONGA launcher (`max_players` in `%APPDATA%\TONGA\Tonga.cfg`, or
+   `Network.MaxClientCount` in `ServerSettings.txt`) to at least the mode's normal size (64 for Conquest and
+   Breakthrough, 32 for Rush), or lower `AutoBotCount` in `Shared\Config.lua` to match. Adding more bots than the
+   server's player limit crashes the server.
+4. Start your TONGA server and join it. The bots arrive a few seconds after the map has loaded for you.
 
 Only the server needs the plugin. Players who join don't need to install anything.
 
@@ -84,7 +88,7 @@ The settings you might want to change, with `!bots set` or in `Shared\Config.lua
 
 | Setting | What it does |
 |---|---|
-| `AutoBotCount` | How many bots join. `auto` (the default) fills the server to the mode's normal size (Rush 32, Conquest 64). A number, like `32`, puts that many bots on every map. `!bots set` applies it right away |
+| `AutoBotCount` | How many bots join. `auto` (the default) fills the server to the mode's normal size (Rush 32, Conquest 64). A number, like `32`, puts that many bots on every map. Keep it at or below the server's **Max Players** (`Network.MaxClientCount`; going over crashes the server). `!bots set` applies it right away |
 | `AutoBotsWaitForHuman` | `true`: bots wait for a real player. `false`: bots start on an empty server |
 | `BotsMakeRoomForHumans` | `true`: a bot leaves when a real player joins its team |
 | `RespawnDelay` | Seconds before a dead bot spawns again |
@@ -108,6 +112,12 @@ Delete that file, or use `!bots reset all`, to go back to `Config.lua`'s values.
 **No bots join.** Check that `Tonga-Bots` is in `modlist.txt`, then wait a few seconds after the map has loaded. With an older TONGA, the bots come once you spawn.
 
 **The map loads but nobody spawns.** The map doesn't have that mode. See [Maps and modes](#maps-and-modes).
+
+**The server crashes while bots are joining.** Your server's **Max Players** setting in the TONGA launcher
+(`max_players` in `%APPDATA%\TONGA\Tonga.cfg`, or `Network.MaxClientCount` in `ServerSettings.txt`) is lower than
+the bot count (for example, `32` on a Conquest server with `AutoBotCount = "auto"`, which tries to fill to 64).
+Raise **Max Players** / `Network.MaxClientCount` to match the mode, or set `AutoBotCount` in `Shared\Config.lua` to
+at most that limit. (If `BotsMakeRoomForHumans` is `false`, leave room for human players too.)
 
 **The server feels slow.** Type `!bots perf`, then lower the bot amount, e.g. `!bots set amount 32`.
 
