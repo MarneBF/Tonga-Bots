@@ -77,8 +77,9 @@ local function noteShots(bot, combat, action, live, info, target, distance, shot
     if combat.burstShotsLeft <= 0 then
         action.fire = false
         -- Pause between bursts, longer at range so recoil settles; a semi / bolt shooter re-aims a little.
-        combat.burstPause = automatic and 0.25 + math.random() * 0.25 + distance * 0.008
-            or SEMI_PAUSE_MIN + math.random() * SEMI_PAUSE_SPAN
+        -- Scaled a little by the bot's temperament (Combat: pace 0.88-1.15).
+        combat.burstPause = (automatic and 0.25 + math.random() * 0.25 + distance * 0.008
+            or SEMI_PAUSE_MIN + math.random() * SEMI_PAUSE_SPAN) * (combat.pace or 1.0)
     end
     -- (The aim error in effect for these rounds is the one drawn after the last shot - traced before the new draw.)
     ShotTracer.Record(bot, target, distance, shots, combat.burstShotIndex == shots, gun, combat.bulletSpeed,
@@ -111,13 +112,15 @@ function Firing.Update(bot, combat, action, soldier, target, aim, live, info, de
     -- A newly seen enemy: react first (0.25-0.6 s, longer far away), then the aim settles over time.
     if combat.engagedId ~= target.id then
         combat.engagedId = target.id
-        -- A new fight at 20-70 m: 6 in 10 get behind cover first (picked up by Cover's next search).
-        combat.engageCover = not bot.cover.active and distance > 20 and distance < 70 and math.random() < 0.6
+        -- A new fight at 20-70 m: 6 in 10 get behind cover first (picked up by Cover's next search); suppressors 3 in 4,
+        -- rushers 4.5 in 10.
+        local coverChance = combat.temperament == "suppressor" and 0.75 or combat.temperament == "rusher" and 0.45 or 0.6
+        combat.engageCover = not bot.cover.active and distance > 20 and distance < 70 and math.random() < coverChance
         -- Faster up close: 0.20-0.35 s within 8 m, blending into the far timing by 24 m (automatics kill in
         -- 0.25-0.55 s up close).
         local u = math.random()
         local near = math.clamp((distance - 8) / 16, 0, 1)
-        combat.reactionTimer = (0.20 + u * 0.15) * (1 - near) + (0.25 + u * 0.35 + distance * 0.004) * near
+        combat.reactionTimer = ((0.20 + u * 0.15) * (1 - near) + (0.25 + u * 0.35 + distance * 0.004) * near) * (combat.pace or 1.0)
         combat.settleTime = 0
         combat.burstShotsLeft = 0
         combat.burstShotIndex = 0
@@ -307,6 +310,10 @@ function Firing.Update(bot, combat, action, soldier, target, aim, live, info, de
             if automatic then
                 local u = math.random()
                 combat.burstShotsLeft = distance < 15 and 4 + math.floor(u * 5) or distance < 40 and 2 + math.floor(u * 3) or 1 + math.floor(u * 2)
+                -- A suppressor holds the trigger one round longer past 15 m.
+                if combat.temperament == "suppressor" and distance >= 15 then
+                    combat.burstShotsLeft += 1
+                end
             else
                 combat.burstShotsLeft = 1
             end
