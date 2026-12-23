@@ -2,6 +2,7 @@
 -- wait for spawner.vehicleReady, SpawnInVehicle, then Driving/Flying adopts it. Up to TANKS_PER_TEAM bot tanks a team.
 -- A spawner that refuses a team is skipped for that team for 60 s; with nothing to deploy, the team pauses 20 s.
 
+local Behavior = require('Behavior')
 local Clock = require('Clock')
 local Log = require('Log')
 local Stats = require('Stats')
@@ -338,6 +339,11 @@ function TankDeploys.Update(deltaTime)
     rescan(deltaTime)
 end
 
+local function tankLimit(team)
+    local use = Behavior.For(team).vehicle
+    return TANKS_PER_TEAM + math.round(use * (use > 0 and 2 or TANKS_PER_TEAM))
+end
+
 -- Whether this respawning bot should deploy a tank now. isBot(player): one of ours.
 function TankDeploys.Wanted(bot, isBot)
     local team = bot.player.teamId
@@ -352,9 +358,14 @@ function TankDeploys.Wanted(bot, isBot)
         Stats.Add("tankDeploysFirstSpawnWait")
         return false
     end
+    -- Fewer voluntary HQ deployments at low utilization. Do not cancel a deployment in flight.
+    local use = Behavior.For(team).vehicle
+    if use < 0 and math.random() >= 1 + use then
+        return false
+    end
     isBotFn = isBot -- Begin checks the tank count again.
     return #spawners > 0 and (pauseUntil[team] or 0) < Clock.now
-        and (botTanks(team, isBot) < TANKS_PER_TEAM or (isBot ~= nil and planesOpenFor(team, nil)))
+        and (botTanks(team, isBot) < tankLimit(team) or (isBot ~= nil and planesOpenFor(team, nil)))
 end
 
 -- Starts a tank deploy for a dead bot: the tanker kit, a spawner and a bundle. True when one is under way
@@ -363,7 +374,7 @@ function TankDeploys.Begin(bot)
     local player = bot.player
     local team = player.teamId
     local isBot = isBotFn
-    local tanksOpen = not isBot or botTanks(team, isBot) < TANKS_PER_TEAM
+    local tanksOpen = not isBot or botTanks(team, isBot) < tankLimit(team)
     local planesOpen = isBot ~= nil and planesOpenFor(team, nil)
     local kind = planesOpen and (not tanksOpen or math.random() < 0.5) and "plane" or "tank"
     local options, skipped = collect(team, kind, player.id)

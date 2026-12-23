@@ -2,6 +2,7 @@
 -- The server gives a pouch to whoever is in a 20-degree cone of the view, else the thrower. No gear with an enemy in
 -- sight (it blinds the bot for ~2 s), except a support's own low-ammo crate.
 
+local Behavior = require('Behavior')
 local Clock = require('Clock')
 local Log = require('Log')
 local Stats = require('Stats')
@@ -78,7 +79,7 @@ local function healthFraction(entry)
 end
 
 -- Is `entry` (a snapshot soldier) low on primary ammo: a bot by its own low-ammo state, a human under 60 rounds.
-local function isLowOnAmmo(entry)
+local function isLowOnAmmo(entry, profile)
     local other = getBot and entry and entry.player and entry.player.isValid and getBot(entry.player)
     if other and other.combat then
         return other.combat.lowAmmo, other.combat.primaryRounds
@@ -88,7 +89,7 @@ local function isLowOnAmmo(entry)
         return false, -1
     end
     local rounds = Weapon.SlotRounds(soldier, 0)
-    return rounds >= 0 and rounds < HUMAN_LOW_ROUNDS, rounds
+    return rounds >= 0 and rounds < HUMAN_LOW_ROUNDS * (1 + 0.5 * profile.supply), rounds
 end
 
 local function start(bot, action, point, what)
@@ -321,7 +322,7 @@ function Supplies.SeekAmmo(bot, _, transform, deltaTime)
         return false
     end
     local feet = transform.trans
-    local position, bestDistance, bestId = Supplies.NearestSupplier(bot, feet, 80.0)
+    local position, bestDistance, bestId = Supplies.NearestSupplier(bot, feet, Behavior.For(bot.player.teamId).supplyRange)
     if not position then
         return false
     end
@@ -342,6 +343,7 @@ end
 -- Each tick (Bot:Update, after combat): timers, a running action, and a new one when there is something to do.
 -- fighting: an enemy in sight. Returns true while an action runs (it owns the view and the move).
 function Supplies.Update(bot, soldier, transform, alive, fighting, deltaTime)
+    local profile = Behavior.For(bot.player.teamId)
     local s = bot.supplies
     s.supplyCooldown -= deltaTime
     s.crateCooldown -= deltaTime
@@ -381,8 +383,8 @@ function Supplies.Update(bot, soldier, transform, alive, fighting, deltaTime)
             tostring(myEntry.health), tostring(myEntry.maxHealth), myHealth * 100))
     end
     -- Own pouch: under half health, nobody in sight.
-    if not fighting and myHealth < 0.5 and s.ownPouchCooldown <= 0 then
-        s.ownPouchCooldown = 25
+    if not fighting and myHealth < 0.5 + 0.20 * profile.supply and s.ownPouchCooldown <= 0 then
+        s.ownPouchCooldown = 25 * profile.supplyInterval
         start(bot, "ownPouch", feet, string.format("healing itself with its own pouch (%.0f%% health)", myHealth * 100))
         return act(bot, me, alive, deltaTime)
     end
@@ -395,7 +397,7 @@ function Supplies.Update(bot, soldier, transform, alive, fighting, deltaTime)
     if s.considerTimer > 0 then
         return false
     end
-    s.considerTimer = 0.5
+    s.considerTimer = 0.5 * profile.supplyInterval
 
     local kind = supplyKind(bot)
     if not kind then
@@ -413,7 +415,7 @@ function Supplies.Update(bot, soldier, transform, alive, fighting, deltaTime)
 
     -- A support low on ammo drops a crate for itself, even mid-fight.
     if kind == "ammoCrate" and available and s.crateCooldown <= 0 and combat.lowAmmo then
-        s.crateCooldown = 30 + math.random() * 10
+        s.crateCooldown = (30 + math.random() * 10) * profile.supplyInterval
         start(bot, "crate", ahead, string.format("placing an ammo crate - own ammo low (%d of %d rounds, %d crate(s))",
             combat.primaryRounds, combat.primaryRoundsMax, charges))
         return act(bot, me, alive, deltaTime)
@@ -423,9 +425,9 @@ function Supplies.Update(bot, soldier, transform, alive, fighting, deltaTime)
     end
 
     -- Its own pouch on itself: thrown up at the open sky (nobody in the cone - the game gives it to the thrower).
-    if s.supplyCooldown <= 0 and ((kind == "ammoPouch" and combat.lowAmmo) or (kind == "medPouch" and myHealth < 0.6)) then
+    if s.supplyCooldown <= 0 and ((kind == "ammoPouch" and combat.lowAmmo) or (kind == "medPouch" and myHealth < 0.6 + 0.18 * profile.supply)) then
         local ammo = kind == "ammoPouch"
-        s.supplyCooldown = ammo and s.ammoPouchCooldown or 6
+        s.supplyCooldown = (ammo and s.ammoPouchCooldown or 6) * profile.supplyInterval
         if myEntry then
             beginVerify(bot, ammo and "ammo" or "med", myEntry, true)
         end
@@ -438,7 +440,7 @@ function Supplies.Update(bot, soldier, transform, alive, fighting, deltaTime)
     local medic = kind == "medPouch" or kind == "medCrate"
     local eye = feet + vector.create(0, me.eyeHeight, 0)
     local nearest, nearestDistance, nearestSquadHuman, close, someoneHurt, lowTeammate = nil, math.huge, false, 0, false, nil
-    local range = kind == "medPouch" and MED_POUCH_RANGE or AMMO_POUCH_RANGE
+    local range = (kind == "medPouch" and MED_POUCH_RANGE or AMMO_POUCH_RANGE) * (1 + 0.25 * profile.supply)
     for _, entry in ipairs(alive) do
         if entry.team == bot.player.teamId and entry.id ~= bot.player.id
             and entry.player and entry.player.isValid and entry.soldier and entry.soldier.isValid then
@@ -447,19 +449,19 @@ function Supplies.Update(bot, soldier, transform, alive, fighting, deltaTime)
             if d < 12 then
                 close += 1
                 someoneHurt = someoneHurt or healthFraction(entry) < 0.9
-                if kind == "ammoCrate" and not lowTeammate and isLowOnAmmo(entry) then
+                if kind == "ammoCrate" and not lowTeammate and isLowOnAmmo(entry, profile) then
                     lowTeammate = entry
                 end
             end
             -- A human squadmate first: HUMAN_SQUAD_PRIORITY_M nearer for the pick, and needy from 85% health, not 75%.
             local squadHuman = entry.player.onlineId ~= 0 and bot.player.squadId ~= 0 and entry.player.squadId == bot.player.squadId
-            local rank = squadHuman and d - HUMAN_SQUAD_PRIORITY_M or d
+            local rank = squadHuman and d - HUMAN_SQUAD_PRIORITY_M * (1 + 0.6 * profile.squad) or d
             if isPouch and d <= range and rank < nearestDistance then
                 local needy
                 if medic then
-                    needy = healthFraction(entry) <= (squadHuman and 0.85 or 0.75)
+                    needy = healthFraction(entry) <= (squadHuman and 0.85 or 0.75) + 0.13 * profile.supply
                 else
-                    needy = isLowOnAmmo(entry)
+                    needy = isLowOnAmmo(entry, profile)
                 end
                 -- The game must accept them too (its check alone is too permissive, so both). -1: can't ask, our rule only.
                 local target = needy and entry.player.soldier
@@ -476,7 +478,7 @@ function Supplies.Update(bot, soldier, transform, alive, fighting, deltaTime)
     end
     if isPouch and nearest and s.supplyCooldown <= 0 then
         local ammo = kind == "ammoPouch"
-        s.supplyCooldown = ammo and s.ammoPouchCooldown or 6
+        s.supplyCooldown = (ammo and s.ammoPouchCooldown or 6) * profile.supplyInterval
         s.targetId = nearest.id
         if nearestSquadHuman then
             Stats.Add("pouchToSquadHuman")
@@ -489,13 +491,13 @@ function Supplies.Update(bot, soldier, transform, alive, fighting, deltaTime)
         return act(bot, me, alive, deltaTime)
     end
     if kind == "ammoCrate" and s.crateCooldown <= 0 and lowTeammate then
-        s.crateCooldown = 30 + math.random() * 10
+        s.crateCooldown = (30 + math.random() * 10) * profile.supplyInterval
         start(bot, "crate", ahead, string.format("placing an ammo crate for %s (%d teammate(s) within 12 m)",
             lowTeammate.player.name, close))
         return act(bot, me, alive, deltaTime)
     end
-    if (kind == "medCrate" or kind == "ammoCrate") and s.crateCooldown <= 0 and close >= 2 and (kind == "ammoCrate" or someoneHurt) then
-        s.crateCooldown = 60 + math.random() * 30
+    if (kind == "medCrate" or kind == "ammoCrate") and s.crateCooldown <= 0 and close >= 2 - math.round(profile.supply) and (kind == "ammoCrate" or someoneHurt) then
+        s.crateCooldown = (60 + math.random() * 30) * profile.supplyInterval
         start(bot, "crate", ahead, string.format("placing %s crate (%d teammate(s) within 12 m)", medic and "a med" or "an ammo", close))
         return act(bot, me, alive, deltaTime)
     end

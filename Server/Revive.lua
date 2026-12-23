@@ -2,6 +2,7 @@
 -- the game's own revive interaction. If the game refuses or it doesn't take, the bot drives the health state directly
 -- (BeginRevive / EndRevive). A downed bot with a reviver on the way doesn't give up.
 
+local Behavior = require('Behavior')
 local Clock = require('Clock')
 local Log = require('Log')
 local Stats = require('Stats')
@@ -82,7 +83,7 @@ local function drop(bot, why, ignore)
     endDirect(r, false)
     if ignore and r then
         -- One ignored teammate at a time: a new one replaces the last.
-        bot.reviveIgnoreId, bot.reviveIgnoreUntil = r.id, Clock.now + IGNORE_SECONDS
+        bot.reviveIgnoreId, bot.reviveIgnoreUntil = r.id, Clock.now + IGNORE_SECONDS * (1 - 0.4 * Behavior.For(bot.player.teamId).revive)
     end
     if r and why then
         Log.Limited("revive dropped", string.format("%s: revive of %s given up - %s", bot.name, r.name, why))
@@ -191,7 +192,7 @@ function Revive.Assign(bots, alive, deltaTime)
                         r.stallFighting, r.stallSupplying = 0.0, 0.0
                     end
                     r.stall += deltaTime
-                    if r.stall > STALL_SECONDS then
+                    if r.stall > STALL_SECONDS * (1 + 0.35 * Behavior.For(bot.player.teamId).revive) then
                         Stats.Add("reviveStalls")
                         incoming[r.id] = nil
                         drop(bot, string.format("%.1f m away, no metre closer in %.0f s - %s", distance, STALL_SECONDS,
@@ -230,8 +231,10 @@ function Revive.Assign(bots, alive, deltaTime)
                         local distance = flatDistance(position, target.position)
                         local medic = bot.kitClass == "Medic"
                         local squadmate = squad ~= 0 and bot.player.squadId == squad
-                        local inRange = (medic and distance < MEDIC_RANGE)
-                            or (squadmate and distance < SQUAD_RANGE * (item.human and 2 or 1))
+                        local profile = Behavior.For(bot.player.teamId)
+                        local reach = 1 + (item.human and 0.65 or 0.50) * profile.revive
+                        local inRange = (medic and distance < MEDIC_RANGE * reach)
+                            or (squadmate and distance < SQUAD_RANGE * reach * (1 + 0.25 * profile.squad) * (item.human and 2 or 1))
                         -- A bot on a recorded route only revives right beside it, so it doesn't leave the route.
                         local onRoute = bot.nav and bot.nav.route ~= nil
                         if inRange and onRoute and distance > ROUTE_REVIVE_RANGE then

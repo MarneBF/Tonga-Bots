@@ -2,6 +2,7 @@
 -- Settings changed here are saved to plugins\Tonga-Bots\data\settings.txt and loaded again at the next start, over
 -- Shared/Config.lua's values.
 
+local Behavior = require('Behavior')
 local Config = require('../Shared/Config')
 local Log = require('Log')
 local Report = require('Report')
@@ -66,6 +67,9 @@ end
 
 -- `text` as a value of the setting's type, or nil when it isn't one. Text in double quotes is unescaped to match %q.
 local function parse(key, text)
+    if Behavior.Key(key) then
+        return Behavior.Parse(key, unquote(text))
+    end
     if key == "NavMapExport" then
         local lower = unquote(text):lower()
         if lower == "auto" then
@@ -94,10 +98,19 @@ local function parse(key, text)
 end
 
 local function save()
+    Behavior.Refresh()
     local lines = {}
     for _, key in ipairs(names) do
         if Config[key] ~= defaults[key] then
             table.insert(lines, key .. " " .. show(Config[key]))
+        end
+        if Behavior.Key(key) then
+            for team = 1, 2 do
+                local value = Behavior.Override(team, key)
+                if value ~= nil then
+                    table.insert(lines, "team" .. team .. "." .. key .. " " .. show(value))
+                end
+            end
         end
     end
     if #lines == 0 then
@@ -114,11 +127,16 @@ local function load()
     end
     for line in text:gmatch("[^\r\n]+") do
         local name, raw = line:match("^%s*(%S+)%s+(.-)%s*$")
-        local key = name and findSetting(name)
+        local team, field = (name or ""):match("^team([12])%.(.+)$")
+        local key = team and Behavior.Key(field) or (name and findSetting(name))
         local value = key and parse(key, raw)
         if value ~= nil then
-            Config[key] = value
-            Log.Notice(string.format("setting %s = %s (from data\\%s)", key, show(value), SETTINGS_FILE))
+            if team then
+                Behavior.Set(tonumber(team), key, value)
+            else
+                Config[key] = value
+            end
+            Log.Notice(string.format("setting %s = %s (from data\\%s)", name, show(value), SETTINGS_FILE))
         else
             Log.Warn(string.format("data\\%s: ignored line \"%s\"", SETTINGS_FILE, line))
         end
@@ -177,7 +195,9 @@ function commands.set(player, args)
     local value = parse(key, raw)
     if value == nil then
         local hint
-        if key == "AutoBotCount" then
+        if Behavior.Key(key) then
+            hint = Behavior.Hint(key)
+        elseif key == "AutoBotCount" then
             hint = "auto or a number, 0 or more"
         elseif key == "NavMapExport" then
             hint = 'false or "auto"'
@@ -211,7 +231,7 @@ function commands.reset(player, args)
     local key = findSetting(args)
     if args:lower() == "all" then
         for _, k in ipairs(names) do
-            Config[k] = defaults[k]
+            Behavior.Set("all", k, defaults[k])
         end
     elseif key then
         Config[key] = defaults[key]
@@ -225,6 +245,94 @@ function commands.reset(player, args)
     end
     Log.Notice(string.format("%s reset %s", tostring(player.name), key or "all settings"))
     reply(player, key and (key .. " = " .. show(Config[key])) or "all settings back to Config.lua's")
+end
+
+-- Behavior views are public, writes use exactly the same permissions as !bots set.
+local scopes = { all = "all", global = "global", team1 = 1, team2 = 2, ["1"] = 1, ["2"] = 2 }
+local function behaviorHelp(player)
+    reply(player, "!bots behavior settings [global|team1|team2|all] | get <scope> <key>")
+    reply(player, "!bots behavior set <scope> <key> <value> | reset <scope> [key|all]")
+    reply(player, "global keeps overrides, all clears them. Use team1 or team2 for an override (*).")
+    reply(player, "0-100 (default 50): " .. Behavior.TuningNames)
+    reply(player, "respawn/giveup: seconds | spawn: 0..1 | order: objective/roam/stop")
+end
+
+local function behaviorSettings(player, scope, key)
+    local list = {}
+    local label = type(scope) == "number" and "team" .. scope or "global"
+    for _, k in ipairs(Behavior.Keys) do
+        if not key or k == key then
+            local own = type(scope) == "number" and Behavior.Override(scope, k) ~= nil
+            table.insert(list, k .. (own and "*" or "") .. "=" .. show(Behavior.Value(scope, k)))
+            if #list == 3 then
+                reply(player, label .. " " .. table.concat(list, ", "))
+                list = {}
+            end
+        end
+    end
+    if #list > 0 then
+        reply(player, label .. " " .. table.concat(list, ", "))
+    end
+end
+
+function commands.behavior(player, args)
+    local action, target, name, raw = args:lower():match("^(%S*)%s*(%S*)%s*(%S*)%s*(.-)$")
+    if action == "" or action == "help" then
+        behaviorHelp(player)
+        return
+    end
+    local scope = scopes[target]
+    if action == "settings" and target == "" then
+        scope = "global"
+    end
+    if not scope then
+        reply(player, "scope: global | all | team1 | team2")
+        return
+    end
+    local key = Behavior.Key(name)
+    local reset = action == "reset"
+    local entire = reset and (name == "" or name == "all")
+    if (action == "settings" and name == "") or (action == "get" and key and raw == "") then
+        if scope == "all" then
+            behaviorSettings(player, "global", key)
+            behaviorSettings(player, 1, key)
+            behaviorSettings(player, 2, key)
+        else
+            behaviorSettings(player, scope, key)
+        end
+        return
+    end
+    if not ((action == "set" and key) or (reset and (entire or key) and raw == "")) then
+        reply(player, "unknown behavior or invalid syntax - !bots behavior help")
+        return
+    end
+    if not isAdmin(player) then
+        reply(player, "only the server's admins (Admins in Config.lua) can do that")
+        return
+    end
+    local value
+    if not reset then
+        value = parse(key, raw)
+        if value == nil then
+            reply(player, key .. " takes " .. Behavior.Hint(key))
+            return
+        end
+    end
+    for _, k in ipairs(Behavior.Keys) do
+        if entire or k == key then
+            if reset then
+                value = type(scope) ~= "number" and defaults[k] or nil
+            end
+            Behavior.Set(scope, k, value)
+        end
+    end
+    save()
+    local message = "behavior " .. action .. " " .. target .. " " .. (key or "all")
+    if key then
+        message ..= " = " .. show(Behavior.Value(scope, key))
+    end
+    Log.Notice(tostring(player.name) .. " " .. message)
+    reply(player, message)
 end
 
 function commands.add(player, args)
@@ -255,7 +363,7 @@ function commands.kickall(player)
 end
 
 function commands.help(player)
-    reply(player, PREFIX .. " report <what happened> | perf | settings")
+    reply(player, PREFIX .. " report <what happened> | perf | settings | behavior help")
     if isAdmin(player) then
         reply(player, PREFIX .. " set amount <count|auto> | set <setting> <value> | reset <setting|all> | add <count> [team] | kickall | callin [supply|smoke|arty|vehicle|v1]")
     end
@@ -272,6 +380,7 @@ function Commands.Install(botManager)
     end
     table.sort(names)
     load()
+    Behavior.Refresh()
 
     Events:Subscribe("Player:Chat", function(player, channel, text)
         local command, word, args = text:match("^%s*(%S+)%s*(%S*)%s*(.-)%s*$")

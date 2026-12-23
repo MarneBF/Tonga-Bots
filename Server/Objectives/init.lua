@@ -2,6 +2,7 @@
 -- Per tick: BeginTick once, then per bot Think before combat (returns where it heads), Commit when an enemy is in
 -- view (keep at the objective anyway), and Move when combat leaves the bot to its order.
 
+local Behavior = require('../Behavior')
 local Clock = require('../Clock')
 local Stats = require('../Stats')
 local Log = require('../Log')
@@ -9,6 +10,8 @@ local Perception = require('../Combat/Perception')
 local Vehicles = require('../Vehicles')
 local Navigator = require('../Movement/Navigator')
 local Steering = require('../Movement/Steering')
+local Bounds = require('../Movement/Bounds')
+local Water = require('../Movement/Water')
 local BadGoals = require('../Movement/BadGoals')
 local GameMode = require('GameMode')
 local Points = require('Points')
@@ -272,7 +275,7 @@ function Objectives.Commit(bot, transform, deltaTime, alive)
             if not Airborne.Commit(bot, transform, enemy) then
                 return false
             end
-        elseif not holdingInteract and not Mcoms.NearestArmedOwn(bot.player.teamId, transform.trans, 120) then
+        elseif not holdingInteract and not Mcoms.NearestArmedOwn(bot.player.teamId, transform.trans, Rush.ResponseRange(bot.player.teamId)) then
             return false
         else
             combat.lastSeenTimer = 0
@@ -299,7 +302,7 @@ function Objectives.Commit(bot, transform, deltaTime, alive)
         if not Rush.Commit(bot, transform, enemy) then
             return false
         end
-    elseif not holdingInteract and not Mcoms.NearestArmedOwn(bot.player.teamId, transform.trans, 120) then
+    elseif not holdingInteract and not Mcoms.NearestArmedOwn(bot.player.teamId, transform.trans, Rush.ResponseRange(bot.player.teamId)) then
         return false
     else
         combat.lastSeenTimer = 0 -- (holding interact or an armed own objective within 120 m: nothing is watched)
@@ -386,6 +389,19 @@ end
 
 -- No objective: hunt the nearest enemy on a navmesh path. True when there was one.
 function Objectives.Hunt(bot, transform, deltaTime, alive)
+    local team = bot.player.teamId
+    local profile = Behavior.For(team)
+    if profile.battle > 0 then
+        local fight = Perception.Hotspot(team)
+        local distance = fight and vector.magnitude(fight - transform.trans)
+        if distance and distance > 10 and distance < 300 * profile.battle
+            and not Bounds.IsOutside(fight, team) and not Water.IsDeep(fight)
+            and not BadGoals.TargetUnreachable(bot, fight) then
+            bot.objective.activity = "heading to reported fighting"
+            Navigator.NavigateTo(bot, transform, fight, deltaTime, true, true)
+            return true
+        end
+    end
     local enemy = Perception.Find(alive, bot.combat.targetId)
     if not enemy then
         return false

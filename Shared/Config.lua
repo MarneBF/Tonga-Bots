@@ -47,8 +47,26 @@ local Config = {
     -- Weapon slots a bot gets: 0 primary, 1 sidearm, 2 and 5 gadgets, 6 grenade.
     LoadoutSlots = { 0, 1, 2, 5, 6 },
 
-    -- What bots do: "objective" (play the mode), "roam" (wander) or "stop" (stand still).
+    -- What bots do: "objective" (play the mode), "roam" (wander) or "stop" (no ordinary movement order, still fights).
     DefaultOrder = "objective",
+
+    -- Team behavior defaults. 0..100, with 50 preserving the original decisions. See !bots behavior help.
+    AttackPressure = 50,         -- commit attackers and keep advancing under fire
+    BattleAttraction = 50,       -- prefer recently spotted concentrations of enemies
+    EngagementDistance = 50,     -- higher means longer infantry engagements
+    FlankingAbility = 50,        -- seek weaker flags and approach from the side
+    DefenseCommitment = 50,      -- post guards and relieve threatened objectives
+    ObjectiveDiscipline = 50,    -- stay on task instead of following distractions
+    SquadCohesion = 50,          -- follow squadmates and human leaders
+    Awareness = 50,              -- sight cone, hearing, notice time and memory
+    ReactionSpeed = 50,          -- time from noticing to being ready to fire
+    Marksmanship = 50,           -- infantry aim accuracy and burst control
+    CoverDiscipline = 50,        -- cover, stance and smoke
+    ReviveWillingness = 50,      -- rescue search radius and risk under fire
+    ResupplyWillingness = 50,    -- health/ammo thresholds, search and supply cadence
+    EngineeringWillingness = 50, -- repair reach and building jobs
+    AntiVehicleWillingness = 50, -- anti-armour class mix, pursuit and engagements
+    VehicleUtilization = 50,     -- free vehicles, passenger seats and HQ deployments
 
     ---------------------------------------------------------------------------------------------------------------
     -- Performance

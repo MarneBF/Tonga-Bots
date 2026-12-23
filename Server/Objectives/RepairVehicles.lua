@@ -4,6 +4,7 @@
 -- escort, threatened-flag relief, active flag capture, and in-progress fortification builds (a Support only walking
 -- toward a fortification may divert to repair an adjacent damaged vehicle).
 
+local Behavior = require('../Behavior')
 local Clock = require('../Clock')
 local Log = require('../Log')
 local Stats = require('../Stats')
@@ -398,7 +399,7 @@ local function refreshDamagedCache()
                     end
                     local vTransform = v.entity.transform
                     local vPos = vTransform and vTransform.trans or v.position
-                    if vPos and hp > 0 and maxHp > 0 and (hp / maxHp) < REPAIR_START_FRAC
+                    if vPos and hp > 0 and maxHp > 0 and (hp / maxHp) < REPAIR_STOP_FRAC
                         and (maxHp - hp) >= MIN_DAMAGE_HP then
                         local liveTeam, human = liveCrewInfo(v.entity, crewTeam)
                         if liveTeam ~= 0 and not Bounds.IsOutside(vPos, liveTeam)
@@ -413,6 +414,11 @@ local function refreshDamagedCache()
             end
         end
     end
+end
+
+local function repairThreshold(team)
+    local willingness = Behavior.For(team).engineer
+    return REPAIR_START_FRAC + willingness * (willingness > 0 and 0.07 or 0.30)
 end
 
 local function pickCandidate(botId, team, feet)
@@ -439,12 +445,12 @@ local function pickCandidate(botId, team, feet)
                     local vPos = vTransform and vTransform.trans or v.position
                     if vPos then
                         local dist = flatDist(feet.x, feet.z, vPos.x, vPos.z)
-                        if dist <= SEARCH_RANGE and math.abs(feet.y - vPos.y) <= APPROACH_MAX_HEIGHT_DIFF then
+                        if dist <= SEARCH_RANGE * (1 + 0.6 * Behavior.For(team).engineer) and math.abs(feet.y - vPos.y) <= APPROACH_MAX_HEIGHT_DIFF then
                             local speedSq = (v.velocityX or 0) ^ 2 + (v.velocityZ or 0) ^ 2
                             local hp = v.entity.health or 0
                             local maxHp = v.entity.maxHealth or 0
                             if speedSq <= maxSpeedSq and hp > 0 and maxHp > 0
-                                and (hp / maxHp) < REPAIR_START_FRAC and (maxHp - hp) >= MIN_DAMAGE_HP then
+                                and (hp / maxHp) < repairThreshold(team) and (maxHp - hp) >= MIN_DAMAGE_HP then
                                 local score = dist - (damagedHuman[i] and HUMAN_PRIORITY_M or 0.0)
                                 if score < bestScore then
                                     bestIdx = i
@@ -529,7 +535,7 @@ function RepairVehicles.Move(bot, transform, deltaTime)
                     releaseJob(bot, botId, job.vehicleId)
                     clearVehicleEfforts(job.vehicleId)
                     job = nil
-                elseif liveTeam ~= team or not vPos or hp <= 0 or maxHp <= 0 or dist > ABANDON_RANGE
+                elseif liveTeam ~= team or not vPos or hp <= 0 or maxHp <= 0 or dist > ABANDON_RANGE * (1 + 0.6 * Behavior.For(team).engineer)
                     or speedSq > MAX_CHASE_SPEED * MAX_CHASE_SPEED
                     or Bounds.IsOutside(vPos, team) or Water.IsWaterAt(vPos.x, vPos.y, vPos.z) then
                     if job.loggedStart then
