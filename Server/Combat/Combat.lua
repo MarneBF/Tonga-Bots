@@ -329,7 +329,7 @@ function Combat.Reset(bot)
     -- Rockets, mines and lunge mines are the new loadout's; release any live shared claims and keep cooldowns.
     local antiTank = bot.antiTank
     if AntiTank.Cancel then
-        AntiTank.Cancel(bot)
+        AntiTank.Cancel(bot, false)
     end
     local freshAntiTank = AntiTank.NewState()
     freshAntiTank.cooldown, freshAntiTank.lungeCooldown = antiTank.cooldown, antiTank.lungeCooldown

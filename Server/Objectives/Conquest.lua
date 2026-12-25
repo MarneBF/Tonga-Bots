@@ -672,12 +672,46 @@ local function longStuck(bot, feet, distance)
         Stats.Add("spotRepicks")
         return
     end
+    if flag.patrolling then
+        flag.patrolTimer, flag.timer = 0, 0
+        markTaken(feet)
+        if math.abs(feet.y - flag.goal.y) <= 2.5
+            and (feet.x - flag.goal.x) ^ 2 + (feet.z - flag.goal.z) ^ 2 < 144.0 then
+            markTaken(flag.goal)
+        end
+        flag.goal = feet
+        Stats.Add("spotRepicks")
+        return
+    end
+    -- Stuck far from the flag while following an optional flank waypoint: drop own flank once without penalizing the flag.
+    if flag.flankActive and flag.flankPoint then
+        flag.flankActive = false
+        flag.flankPoint = nil
+        Stats.Add("flankStuckDropped")
+        return
+    end
+    -- Normal non-patrol longStuck: only penalize and repick flag.goal when it belongs to the active flag,
+    -- matches the active navigation goal, is on the same floor, and is actually within 12 m of feet.
+    if flag.goalFor ~= flag.key then
+        return
+    end
+    local nav = bot.nav
+    local activeGoal = nav and (nav.liveGoal or nav.goal) or nil
+    if activeGoal ~= nil then
+        local dry = bot.steer and bot.steer.water and bot.steer.water.dryGoal or nil
+        local matchesFlag = sameSpot(activeGoal, flag.goal)
+            or (dry ~= nil and sameSpot(activeGoal, dry.dry) and sameSpot(dry.goal, flag.goal))
+        if not matchesFlag then
+            return
+        end
+    end
+    if math.abs(feet.y - flag.goal.y) > 2.5
+        or (feet.x - flag.goal.x) ^ 2 + (feet.z - flag.goal.z) ^ 2 >= 144.0 then
+        return
+    end
     flag.patrolTimer, flag.timer = 0, 0
     markTaken(feet)
     markTaken(flag.goal)
-    if flag.patrolling then
-        flag.goal = feet
-    end
     Stats.Add("spotRepicks")
 end
 

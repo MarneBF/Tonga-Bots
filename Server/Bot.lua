@@ -101,6 +101,7 @@ function Bot:ResetLife()
     self.shipBorneFrom = nil
     self.boatLandedAt = nil
     self.reviveStandWindow = nil
+    self.lastReviveStandWindow = 0.0
     self.planeGunner = nil
     self.calm = false
     self.wantsVehicle = math.random() < 0.35 -- (drawn once per life - Movement/Driving.lua)
@@ -160,6 +161,15 @@ end
 
 function Bot:IsHoldingFire()
     return self.sentLevels ~= nil and self.sentLevels[EntryInputActionEnum.EIAFire] == 1
+end
+
+-- Same-soldier revive out of man-down (may not run ResetLife): clear active escape/input history and re-anchor.
+function Bot:OnRevived()
+    self.wantCrouch = false
+    self.lastReviveStandWindow = self.reviveStandWindow or 0.0
+    if Steering.OnRevive then
+        Steering.OnRevive(self)
+    end
 end
 
 -- Called from Player:Killed: release all inputs immediately and guard the killed soldier briefly in case the kill
@@ -307,6 +317,9 @@ function Bot:Update(deltaTime, soldier, alive)
             steer.dropVaultFailUntil = 0.0
             steer.vaultHoldTimer = 0.0
             steer.viewYawKnown = false
+            if Steering.ResetPhysicalProgress then
+                Steering.ResetPhysicalProgress(self)
+            end
         end
         if (nav and (nav.request ~= 0 or (nav.path and #nav.path > 0)
             or nav.doorExit ~= nil or nav.areaBypass ~= nil or nav.dryApproachActive == true)) or hasWater then
@@ -376,12 +389,21 @@ function Bot:Update(deltaTime, soldier, alive)
         return
     end
     self.steer.moveDecision = nil
+    local feet = transform.trans
+    if (self.reviveStandWindow or 0.0) > (self.lastReviveStandWindow or 0.0) then
+        if Steering.OnRevive then
+            Steering.OnRevive(self)
+        end
+    end
+    self.lastReviveStandWindow = self.reviveStandWindow or 0.0
+    if Steering.SettlePhysicalProgress then
+        Steering.SettlePhysicalProgress(self, soldier, feet)
+    end
     start = Perf.Start()
     local goal = self:OrderGoal(transform, deltaTime)
     Perf.Stop("orderGoal", start)
     start = Perf.Start()
     local objectiveOrder = self.order.kind == "objective"
-    local feet = transform.trans
     -- Systems Combat.Update calls at fixed points of its own order.
     local owner = {
         -- A pouch / crate / own-pouch action, under way or new (UpdateGear): it has the bot for ~2 s.
@@ -533,6 +555,21 @@ function Bot:Update(deltaTime, soldier, alive)
     Melee.ApplyInputLock(self, false)
     self:ApplyPose(soldier, deltaTime)
     self:ApplyInput()
+    if Steering.RecordExecutedMove then
+        local steer = self.steer
+        local doorJustActed = steer ~= nil and steer.doorActionAt ~= nil and Clock.now >= steer.doorActionAt
+            and (Clock.now - steer.doorActionAt) < 0.35
+        local sepYielded = self.separationYield ~= nil and Clock.now >= self.separationYield
+            and (Clock.now - self.separationYield) < 0.35
+        local validFootMove = not outside and mode ~= "owned" and mode ~= "hold"
+            and not Melee.IsLocked(self) and not self.action.interact
+            and not (self.revive and self.revive.started) and not Build.Busy(self)
+            and not (steer and steer.water and (steer.water.swimming or steer.water.crossing))
+            and not (self.nav and self.nav.doorExit ~= nil) and not doorJustActed
+            and not (self.fall and ((self.fall.time or 0.0) > 0.3 or self.fall.airborneExit == true))
+            and not sepYielded and (steer == nil or (steer.trafficStuckStreak or 0) == 0)
+        Steering.RecordExecutedMove(self, soldier, transform, deltaTime, validFootMove, true)
+    end
     Perf.Stop("inputPose", start)
 end
 
@@ -657,6 +694,7 @@ function Bot:IsCalm()
         and not (self.antiTank and (self.antiTank.rocket or self.antiTank.lunge or self.antiTank.mine))
         and not Melee.IsLocked(self)
         and steer.windowTimer <= 0 and steer.dropVaultTimer <= 0 and (steer.vaultHoldTimer or 0) <= 0 and not steer.water.swimming and not self.passive
+        and not (steer.phys and steer.phys.unwedge and steer.phys.unwedge.active)
         and not self.flight and not self.player.inVehicle
         and not (self.drive and (self.drive.phase == "driving" or self.drive.phase == "riding" or self.drive.phase == "manning"))
         and not self.buildTest and not self.vehicleTestDrive
@@ -676,6 +714,9 @@ function Bot:ReleaseInput()
         end
     end
     self.wantCrouch = false
+    if Steering.CancelUnwedge then
+        Steering.CancelUnwedge(self)
+    end
     clearCombatInputState(self)
     if self.sentLevels and not self.inputReleased then
         -- Force a fresh EIAFire = 0 write on release transition even if cached state drifted.
@@ -803,6 +844,12 @@ function Bot:ApplyPose(soldier, deltaTime)
         return
     end
     self.reviveStandWindow = (self.reviveStandWindow or 0) - deltaTime
+    self.lastReviveStandWindow = math.max(self.reviveStandWindow, 0.0)
+    local u = self.steer and self.steer.phys and self.steer.phys.unwedge
+    if u and u.wantPoseEdge then
+        u.wantPoseEdge = false
+        self.poseTimer = 0.0
+    end
     self.poseTimer -= deltaTime
     if self.poseTimer > 0 then
         return

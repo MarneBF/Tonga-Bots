@@ -19,7 +19,18 @@ local ISOLATION_MIN_CONFIRMED = 2 -- minimum unreachable distant peers required 
 local ISOLATION_LARGE_TEAM_SIZE = 6 -- peer count threshold for requiring ISOLATION_LARGE_TEAM_MIN
 local ISOLATION_LARGE_TEAM_MIN = 3 -- minimum unreachable distant peers required when >= ISOLATION_LARGE_TEAM_SIZE peers exist
 local ISOLATION_STRIDE_TARGET = 8 -- max peer probes per isolation scan before striding
+local ORIGIN_TRUST = {
+    PHYS_ANCHOR_SQ = 9.0, -- m^2 (3 m radius matching physical stuck anchor)
+    LIFT_RADIUS_SQ = 9.0, -- m^2 (3 m radius matching obstacle lift cooldown)
+    LIFT_MAX_DY = 2.5, -- m vertical span matching obstacle lift cooldown
+    SAME_SPOT_SQ = 2.25, -- m^2 (1.5 m radius classifying consecutive failures as same-spot)
+    INDEPENDENT_ORIGIN_SQ = 9.0, -- m^2 (3 m separation between independent failure origins)
+    LOCAL_FAIL_TTL = 60.0, -- s retention for local-only failed goal records
+    LOCAL_FAIL_CAP = 16, -- max bounded local-only failure records kept
+    LOCAL_CALLBACK_COOLDOWN = 10.0, -- s minimum interval between repeated localOnly callbacks at one spot
+}
 local list = {} -- { x, y, z, untilTime, belowY }
+local recentLocalFails = {} -- { gx, gy, gz, fx, fy, fz, botId, at }
 
 local function isIsolatedOnMesh(pos, peers)
     if not pos or not peers or not NavMesh or NavMesh.IsReachable == nil then
@@ -65,7 +76,115 @@ BadGoals.version = 0
 
 function BadGoals.Reset()
     list = {}
+    recentLocalFails = {}
     BadGoals.version += 1
+end
+
+local function hasIndependentLocalFail(botId, feet, goal, now)
+    local found = false
+    for i = #recentLocalFails, 1, -1 do
+        local rec = recentLocalFails[i]
+        if now < rec.at or now - rec.at >= ORIGIN_TRUST.LOCAL_FAIL_TTL then
+            table.remove(recentLocalFails, i)
+        elseif not found and rec.botId ~= botId
+            and (rec.gx - goal.x) ^ 2 + (rec.gz - goal.z) ^ 2 < NEAR_FLAT_SQ
+            and math.abs(rec.gy - goal.y) <= SAME_FLOOR_DY then
+            local fdx, fdz = rec.fx - feet.x, rec.fz - feet.z
+            if fdx * fdx + fdz * fdz >= ORIGIN_TRUST.INDEPENDENT_ORIGIN_SQ
+                or math.abs(rec.fy - feet.y) > SAME_FLOOR_DY then
+                found = true
+            end
+        end
+    end
+    return found
+end
+
+local function noteLocalFail(botId, feet, goal, now)
+    for i = 1, #recentLocalFails do
+        local rec = recentLocalFails[i]
+        if rec.botId == botId
+            and (rec.gx - goal.x) ^ 2 + (rec.gz - goal.z) ^ 2 < NEAR_FLAT_SQ
+            and math.abs(rec.gy - goal.y) <= SAME_FLOOR_DY then
+            rec.fx, rec.fy, rec.fz, rec.at = feet.x, feet.y, feet.z, now
+            return
+        end
+    end
+    if #recentLocalFails < ORIGIN_TRUST.LOCAL_FAIL_CAP then
+        recentLocalFails[#recentLocalFails + 1] = {
+            gx = goal.x, gy = goal.y, gz = goal.z,
+            fx = feet.x, fy = feet.y, fz = feet.z,
+            botId = botId, at = now,
+        }
+    else
+        local oldestIdx, oldestAt = 1, math.huge
+        for i = 1, #recentLocalFails do
+            if recentLocalFails[i].at < oldestAt then
+                oldestIdx, oldestAt = i, recentLocalFails[i].at
+            end
+        end
+        local rec = recentLocalFails[oldestIdx]
+        rec.gx, rec.gy, rec.gz = goal.x, goal.y, goal.z
+        rec.fx, rec.fy, rec.fz = feet.x, feet.y, feet.z
+        rec.botId, rec.at = botId, now
+    end
+end
+
+local function untrustedFailedOrigin(bot, nav, feet, goal, now)
+    local phys = bot and bot.steer and bot.steer.phys
+    if phys and (phys.stage or 0) >= 1 and phys.anchorX ~= nil then
+        local dx, dz = feet.x - phys.anchorX, feet.z - phys.anchorZ
+        if dx * dx + dz * dz < ORIGIN_TRUST.PHYS_ANCHOR_SQ
+            and math.abs(feet.y - (phys.anchorY or feet.y)) <= SAME_FLOOR_DY then
+            return "physically trapped"
+        end
+    end
+    if nav and nav.lastLiftPendingCheck == true and nav.lastLiftPos ~= nil then
+        local dx, dz = feet.x - nav.lastLiftPos.x, feet.z - nav.lastLiftPos.z
+        if dx * dx + dz * dz < ORIGIN_TRUST.LIFT_RADIUS_SQ
+            and math.abs(feet.y - nav.lastLiftPos.y) <= ORIGIN_TRUST.LIFT_MAX_DY then
+            return "post-lift recheck pending"
+        end
+    end
+    if phys ~= nil and phys.hasMoved ~= true and nav and nav.unreachableFromX ~= nil then
+        local dx, dz = feet.x - nav.unreachableFromX, feet.z - nav.unreachableFromZ
+        if dx * dx + dz * dz < ORIGIN_TRUST.SAME_SPOT_SQ
+            and math.abs(feet.y - (nav.unreachableFromY or feet.y)) <= SAME_FLOOR_DY then
+            local botId = bot and ((bot.player and bot.player.id) or bot.id) or 0
+            if not hasIndependentLocalFail(botId, feet, goal, now) then
+                noteLocalFail(botId, feet, goal, now)
+                return "same-spot failure without movement history"
+            end
+        end
+    end
+    return nil
+end
+
+local function invokeLocalBadGoal(bot, nav, feet, goal, now)
+    if not BadGoals.OnBadGoal then
+        return
+    end
+    if nav and nav.localBadGoalAt ~= nil and now >= nav.localBadGoalAt
+        and now - nav.localBadGoalAt < ORIGIN_TRUST.LOCAL_CALLBACK_COOLDOWN
+        and nav.localBadGoalX ~= nil and nav.localBadGoalGoalX ~= nil then
+        local fdx, fdz = feet.x - nav.localBadGoalX, feet.z - nav.localBadGoalZ
+        local gdx, gdz = goal.x - nav.localBadGoalGoalX, goal.z - nav.localBadGoalGoalZ
+        if fdx * fdx + fdz * fdz < ORIGIN_TRUST.PHYS_ANCHOR_SQ
+            and math.abs(feet.y - (nav.localBadGoalY or feet.y)) <= SAME_FLOOR_DY
+            and gdx * gdx + gdz * gdz < NEAR_FLAT_SQ
+            and math.abs(goal.y - (nav.localBadGoalGoalY or goal.y)) <= SAME_FLOOR_DY then
+            return
+        end
+    end
+    if nav then
+        nav.localBadGoalAt = now
+        nav.localBadGoalX = feet.x
+        nav.localBadGoalY = feet.y
+        nav.localBadGoalZ = feet.z
+        nav.localBadGoalGoalX = goal.x
+        nav.localBadGoalGoalY = goal.y
+        nav.localBadGoalGoalZ = goal.z
+    end
+    BadGoals.OnBadGoal(bot, feet, goal, nil, true)
 end
 
 local function sameBadHeight(b, y)
@@ -161,6 +280,9 @@ function BadGoals.OnPathResult(bot, nav, feet, goal, state, waypoints, moving, p
         nav.unreachable = nil
         nav.unreachableOrig = nil
         nav.unreachableMoving = nil
+        nav.unreachableFromX = nil
+        nav.unreachableFromY = nil
+        nav.unreachableFromZ = nil
         return
     end
     if isMoving then
@@ -171,23 +293,34 @@ function BadGoals.OnPathResult(bot, nav, feet, goal, state, waypoints, moving, p
     if last and sameOrigFloor and sameMoving
         and (goal.x - last.x) ^ 2 + (goal.z - last.z) ^ 2 < NEAR_FLAT_SQ
         and math.abs(goal.y - last.y) <= SAME_FLOOR_DY then
+        local now = Clock.now
+        local untrustedWhy = (state == "failed" and not isMoving)
+            and untrustedFailedOrigin(bot, nav, feet, goal, now) or nil
         nav.unreachable = nil
         nav.unreachableOrig = nil
         nav.unreachableMoving = nil
+        nav.unreachableFromX = nil
+        nav.unreachableFromY = nil
+        nav.unreachableFromZ = nil
         if isMoving then
             Stats.Add("unreachableOtherGoals")
-            nav.unreachableOther, nav.unreachableOtherAt = goal, Clock.now
+            nav.unreachableOther, nav.unreachableOtherAt = goal, now
             Log.Limited("unreachable other", string.format("%s: goal [%.1f, %.1f, %.1f] is unreachable - %s - a moving goal (enemy / vehicle / supplier): not chased there for 20 s",
                 bot.name, goal.x, goal.y, goal.z, why))
+            return
+        end
+        if untrustedWhy then
+            Stats.Add("badGoalLocalOnlyUntrusted")
+            Log.Limited("bad goal local", string.format("%s: untrusted origin (%s) at [%.1f, %.1f, %.1f] - skipped marking [%.1f, %.1f, %.1f] as bad goal",
+                bot.name, untrustedWhy, feet.x, feet.y, feet.z, goal.x, goal.y, goal.z))
+            invokeLocalBadGoal(bot, nav, feet, goal, now)
             return
         end
         if state == "failed" and isIsolatedOnMesh(feet, peers) then
             Stats.Add("badGoalIslandPrevented")
             Log.Limited("bad goal island", string.format("%s: isolated navmesh at [%.1f, %.1f, %.1f] - skipped marking [%.1f, %.1f, %.1f] as bad goal",
                 bot.name, feet.x, feet.y, feet.z, goal.x, goal.y, goal.z))
-            if BadGoals.OnBadGoal then
-                BadGoals.OnBadGoal(bot, feet, goal, nil, true)
-            end
+            invokeLocalBadGoal(bot, nav, feet, goal, now)
             return
         end
         Stats.Add("goalsUnreachableByPath")
@@ -201,6 +334,9 @@ function BadGoals.OnPathResult(bot, nav, feet, goal, state, waypoints, moving, p
         nav.unreachable = goal
         nav.unreachableOrig = checkOrig
         nav.unreachableMoving = isMoving
+        nav.unreachableFromX = feet.x
+        nav.unreachableFromY = feet.y
+        nav.unreachableFromZ = feet.z
     end
 end
 

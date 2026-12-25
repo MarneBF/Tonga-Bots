@@ -80,6 +80,38 @@ local ESCAPE_OPT = {
     DROP_VAULT_COOLDOWN = 20.0, -- s per-spot cooldown after a drop vault fails to descend
     DROP_VAULT_RADIUS = 2.5, -- m radius grouping repeated failed drop vaults at the same ledge
 }
+local PHYS_STUCK = {
+    WINDOW_SEC = 2.0, -- s effective movement per physical stuck window
+    MAX_EXCURSION_SQ = 0.30 * 0.30, -- m^2 max horizontal excursion inside a stalled window
+    SUSPECT_WINDOWS = 2, -- consecutive stalled windows to enter suspected physical stuck
+    CONFIRM_WINDOWS = 3, -- consecutive stalled windows to confirm physically wedged
+    LEAVE_DIST_SQ = 3.0 * 3.0, -- m^2 horizontal displacement from anchor to start escape confirmation
+    LEAVE_FAR_SQ = 6.0 * 6.0, -- m^2 horizontal displacement confirming immediate escape
+    LEAVE_MOVE_SEC = 0.95, -- s sustained effective movement beyond 3 m to confirm escape
+    MOVED_EVIDENCE_SQ = 1.5 * 1.5, -- m^2 healthy displacement proving normal walking history
+    FLOOR_CONFIRM_SEC = 0.25, -- s sustained height shift >= FLOOR_MISMATCH_DY (excluding jump apex)
+    TRAPPED_TTL = 15.0, -- s physical trapped expiry renewed while physically stuck
+    FAIL_DIR_CAP = 8, -- max per-anchor failed escape direction records kept
+    FAIL_DIR_TTL = 25.0, -- s hard-exclusion window for an executed failed escape direction
+    FAIL_DIR_ANCHOR_SQ = 3.0 * 3.0, -- m^2 anchor radius matching failed escape directions
+    FAIL_DIR_COS = 0.85, -- min horizontal dot product matching a failed escape direction (~31.8 deg)
+    UNWEDGE_DURATION = 0.45, -- s target crouched execution duration (0.35-0.60 s)
+    UNWEDGE_MAX_TIMEOUT = 0.75, -- s total timeout if pose does not switch
+    UNWEDGE_STEP_LEN = 1.0, -- m short crouch-unwedge step length and displacement cap (0.8-1.2 m)
+    UNWEDGE_DONE_DIST_SQ = 0.50 * 0.50, -- m^2 displacement ending short escape early for walk verification
+    UNWEDGE_FAIL_DIST = 0.35, -- m minimum displacement before marking an executed short escape failed
+    UNWEDGE_COOLDOWN = 0.20, -- s settle pause between short escape direction attempts
+    BACKOFF_STEPS = { 2.0, 4.0, 8.0, 16.0 }, -- s escalating retry waits when all 3 directions fail
+    CRUMB_CURSOR_TTL = 15.0, -- s validity of saved PickEscapeCrumb scan cursor at the same anchor
+    CRUMB_CURSOR_RADIUS_SQ = 2.5 * 2.5, -- m^2 anchor radius for saved PickEscapeCrumb scan cursor
+    LIFT_GUARD_RADIUS_SQ = 3.0 * 3.0, -- m^2 radius around a recent lift where re-marking is skipped
+    LIFT_GUARD_DY = 2.5, -- m vertical band for recent obstacle lift guard
+    LIFT_GUARD_TTL = 8.0, -- s window matching Navigator LIFT_COOLDOWN
+    DT_CAP = 0.25, -- s max per-tick dt credited to physical progress timers
+}
+
+-- Optional hook wired by Navigator.lua: (bot, isTrapped, duration).
+Steering.OnPhysicalTrapped = nil
 
 -- Obstacle probes: no water, ragdolls, soldiers or phantoms, with detail collision (railings and props only have
 -- detail collision - without it the probes walked through them).
@@ -197,6 +229,563 @@ local function isVaultCellFailed(state, feet, dx, dz)
     return LocalNav.IsVaultCellFailed ~= nil and LocalNav.IsVaultCellFailed(state, feet, dx, dz) or false
 end
 
+local function newUnwedgeState()
+    return {
+        active = false,
+        kind = nil,
+        dirX = 0.0,
+        dirZ = 0.0,
+        startX = 0.0,
+        startY = 0.0,
+        startZ = 0.0,
+        elapsed = 0.0,
+        poseElapsed = 0.0,
+        executedTicks = 0,
+        triedMask = 0,
+        cooldownUntil = 0.0,
+        pendingProbe = false,
+        hadOrdinaryRecovery = false,
+        wantPoseEdge = false,
+    }
+end
+
+local function newPhysState()
+    return {
+        anchorX = nil,
+        anchorY = nil,
+        anchorZ = nil,
+        floorY = nil,
+        floorChangeSec = 0.0,
+        maxExcursionSq = 0.0,
+        windowMoveSec = 0.0,
+        stalledWindows = 0,
+        stage = 0,
+        hasMoved = false,
+        escapeMoveSec = 0.0,
+        eventId = 0,
+        obstacleMarkedEvent = 0,
+        softBlockedEvent = 0,
+        dangerNotedEvent = 0,
+        chokeNotedEvent = 0,
+        lastClock = nil,
+        lastSoldier = nil,
+        botUpdateActive = false,
+        pendingMove = false,
+        pendingDt = 0.0,
+        backoffIdx = 0,
+        nextRetryAt = 0.0,
+        replanGoalX = nil,
+        replanGoalY = nil,
+        replanGoalZ = nil,
+        failedDirs = {},
+        backtrackExecTicks = 0,
+        backtrackKind = nil,
+        backtrackDirX = 0.0,
+        backtrackDirZ = 0.0,
+        unwedge = newUnwedgeState(),
+    }
+end
+
+local function resetUnwedge(u, triggerExitEdge)
+    local wasActive = u.active == true
+    u.active = false
+    u.kind = nil
+    u.dirX = 0.0
+    u.dirZ = 0.0
+    u.startX = 0.0
+    u.startY = 0.0
+    u.startZ = 0.0
+    u.elapsed = 0.0
+    u.poseElapsed = 0.0
+    u.executedTicks = 0
+    u.triedMask = 0
+    u.cooldownUntil = 0.0
+    u.pendingProbe = false
+    u.hadOrdinaryRecovery = false
+    if triggerExitEdge and wasActive then
+        u.wantPoseEdge = true
+    elseif not triggerExitEdge then
+        u.wantPoseEdge = false
+    end
+end
+
+local function resetPhysState(phys, keepEventSeq, movedEvidence)
+    phys.anchorX = nil
+    phys.anchorY = nil
+    phys.anchorZ = nil
+    phys.floorY = nil
+    phys.floorChangeSec = 0.0
+    phys.maxExcursionSq = 0.0
+    phys.windowMoveSec = 0.0
+    phys.stalledWindows = 0
+    phys.stage = 0
+    phys.hasMoved = movedEvidence == true
+    phys.escapeMoveSec = 0.0
+    if not keepEventSeq then
+        phys.eventId = 0
+        phys.obstacleMarkedEvent = 0
+        phys.softBlockedEvent = 0
+        phys.dangerNotedEvent = 0
+        phys.chokeNotedEvent = 0
+        phys.lastClock = nil
+        phys.lastSoldier = nil
+        phys.botUpdateActive = false
+    end
+    phys.pendingMove = false
+    phys.pendingDt = 0.0
+    phys.backoffIdx = 0
+    phys.nextRetryAt = 0.0
+    phys.replanGoalX = nil
+    phys.replanGoalY = nil
+    phys.replanGoalZ = nil
+    if phys.failedDirs then
+        table.clear(phys.failedDirs)
+    else
+        phys.failedDirs = {}
+    end
+    phys.backtrackExecTicks = 0
+    phys.backtrackKind = nil
+    phys.backtrackDirX = 0.0
+    phys.backtrackDirZ = 0.0
+    if phys.unwedge then
+        resetUnwedge(phys.unwedge, keepEventSeq == true)
+    else
+        phys.unwedge = newUnwedgeState()
+    end
+end
+
+local function ensurePhys(state)
+    if not state then
+        return nil
+    end
+    local phys = state.phys
+    if not phys then
+        phys = newPhysState()
+        state.phys = phys
+    end
+    return phys
+end
+
+local function clearNavLiftCache(bot)
+    local nav = bot and bot.nav
+    if nav then
+        nav.lastLiftPos = nil
+        nav.lastLiftAt = -1e9
+        nav.lastEmptyLiftPos = nil
+        nav.lastEmptyLiftAt = -1e9
+        nav.lastLiftPendingCheck = false
+    end
+end
+
+local function justLiftedHere(nav, feet)
+    if not nav or not feet or not nav.lastLiftPos then
+        return false
+    end
+    local now = Clock.now
+    local liftAt = nav.lastLiftAt or -1e9
+    local recent = now >= liftAt and (now - liftAt) < PHYS_STUCK.LIFT_GUARD_TTL
+    if not recent and nav.lastLiftPendingCheck ~= true then
+        return false
+    end
+    local dx = feet.x - nav.lastLiftPos.x
+    local dz = feet.z - nav.lastLiftPos.z
+    return (dx * dx + dz * dz) < PHYS_STUCK.LIFT_GUARD_RADIUS_SQ
+        and math.abs(feet.y - nav.lastLiftPos.y) <= PHYS_STUCK.LIFT_GUARD_DY
+end
+
+local function markEscapeDirFailedVec(phys, ax, ay, az, ux, uz)
+    if not phys then
+        return
+    end
+    local list = phys.failedDirs
+    if not list then
+        list = {}
+        phys.failedDirs = list
+    end
+    local now = Clock.now
+    local untilTime = now + PHYS_STUCK.FAIL_DIR_TTL
+    local evId = phys.eventId or 0
+    local slot = nil
+    local oldestIdx, oldestTime = 1, math.huge
+    for i = 1, #list do
+        local rec = list[i]
+        local dx, dz = ax - rec.ax, az - rec.az
+        if (dx * dx + dz * dz) < PHYS_STUCK.FAIL_DIR_ANCHOR_SQ
+            and math.abs(ay - rec.ay) <= FLOOR_MISMATCH_DY
+            and (ux * rec.dx + uz * rec.dz) >= PHYS_STUCK.FAIL_DIR_COS then
+            rec.ax, rec.ay, rec.az = ax, ay, az
+            rec.dx, rec.dz = ux, uz
+            rec.untilTime = untilTime
+            rec.eventId = evId
+            return
+        end
+        if rec.untilTime <= now and rec.eventId ~= evId and not slot then
+            slot = rec
+        elseif rec.untilTime < oldestTime then
+            oldestIdx, oldestTime = i, rec.untilTime
+        end
+    end
+    if slot then
+        slot.ax, slot.ay, slot.az = ax, ay, az
+        slot.dx, slot.dz = ux, uz
+        slot.untilTime = untilTime
+        slot.eventId = evId
+    elseif #list < PHYS_STUCK.FAIL_DIR_CAP then
+        list[#list + 1] = { ax = ax, ay = ay, az = az, dx = ux, dz = uz, untilTime = untilTime, eventId = evId }
+    else
+        local rec = list[oldestIdx]
+        rec.ax, rec.ay, rec.az = ax, ay, az
+        rec.dx, rec.dz = ux, uz
+        rec.untilTime = untilTime
+        rec.eventId = evId
+    end
+end
+
+local function isEscapeDirFailedVec(phys, feet, ux, uz)
+    if not phys or not phys.failedDirs or #phys.failedDirs == 0 then
+        return false, false
+    end
+    local now = Clock.now
+    local evId = phys.eventId or 0
+    local activeStuck = (phys.stage or 0) >= 1 and evId > 0
+    local softDemoted = false
+    for i = 1, #phys.failedDirs do
+        local rec = phys.failedDirs[i]
+        local dx, dz = feet.x - rec.ax, feet.z - rec.az
+        if (dx * dx + dz * dz) < PHYS_STUCK.FAIL_DIR_ANCHOR_SQ
+            and math.abs(feet.y - rec.ay) <= FLOOR_MISMATCH_DY
+            and (ux * rec.dx + uz * rec.dz) >= PHYS_STUCK.FAIL_DIR_COS then
+            if now < rec.untilTime then
+                return true, true
+            elseif activeStuck and rec.eventId == evId then
+                softDemoted = true
+            end
+        end
+    end
+    return false, softDemoted
+end
+
+function Steering.IsEscapeDirFailed(state, feet, target)
+    if not state or not feet or not target then
+        return false, false
+    end
+    local dx, dz = target.x - feet.x, target.z - feet.z
+    local len = math.sqrt(dx * dx + dz * dz)
+    if len < 1e-3 then
+        return false, false
+    end
+    return isEscapeDirFailedVec(state.phys, feet, dx / len, dz / len)
+end
+
+function Steering.MarkEscapeDirFailed(state, anchor, target)
+    if not state or not anchor or not target then
+        return
+    end
+    local dx, dz = target.x - anchor.x, target.z - anchor.z
+    local len = math.sqrt(dx * dx + dz * dz)
+    if len < 1e-3 then
+        return
+    end
+    markEscapeDirFailedVec(ensurePhys(state), anchor.x, anchor.y, anchor.z, dx / len, dz / len)
+end
+
+function Steering.IsPhysicallyStuck(bot, feet)
+    local phys = bot and bot.steer and bot.steer.phys
+    if not phys or (phys.stage or 0) < 1 or phys.anchorX == nil then
+        return false, 0
+    end
+    if feet then
+        local dx, dz = feet.x - phys.anchorX, feet.z - phys.anchorZ
+        if (dx * dx + dz * dz) >= PHYS_STUCK.LEAVE_DIST_SQ
+            or math.abs(feet.y - (phys.anchorY or feet.y)) > FLOOR_MISMATCH_DY then
+            return false, 0
+        end
+    end
+    return true, phys.stage
+end
+
+function Steering.CancelUnwedge(bot)
+    local phys = bot and bot.steer and bot.steer.phys
+    if not phys then
+        return
+    end
+    phys.pendingMove = false
+    phys.pendingDt = 0.0
+    if phys.unwedge and phys.unwedge.active then
+        phys.unwedge.active = false
+        phys.unwedge.wantPoseEdge = true
+    end
+end
+
+function Steering.OnTaskReset(bot)
+    local phys = bot and bot.steer and bot.steer.phys
+    if not phys then
+        return
+    end
+    phys.backtrackExecTicks = 0
+    phys.backtrackKind = nil
+    if phys.unwedge and phys.unwedge.active then
+        phys.unwedge.active = false
+        phys.unwedge.wantPoseEdge = true
+    end
+end
+
+function Steering.ResetPhysicalProgress(bot, feet, soldier)
+    local state = bot and bot.steer
+    if not state then
+        return
+    end
+    local phys = ensurePhys(state)
+    resetPhysState(phys, false, false)
+    phys.lastClock = Clock.now
+    phys.lastSoldier = soldier
+    if feet then
+        phys.anchorX, phys.anchorY, phys.anchorZ = feet.x, feet.y, feet.z
+        phys.floorY = feet.y
+    end
+    if Steering.OnPhysicalTrapped then
+        Steering.OnPhysicalTrapped(bot, false)
+    end
+end
+
+function Steering.OnRevive(bot)
+    Steering.ResetPhysicalProgress(bot, nil, nil)
+    if bot then
+        bot.wantCrouch = false
+    end
+end
+
+function Steering.SettlePhysicalProgress(bot, soldier, feet)
+    local state = bot and bot.steer
+    if not state or not feet then
+        return
+    end
+    local phys = ensurePhys(state)
+    local now = Clock.now
+    if (phys.lastClock ~= nil and now < phys.lastClock)
+        or (soldier ~= nil and phys.lastSoldier ~= nil and soldier ~= phys.lastSoldier) then
+        resetPhysState(phys, false, false)
+        if Steering.OnPhysicalTrapped then
+            Steering.OnPhysicalTrapped(bot, false)
+        end
+    end
+    phys.lastClock = now
+    if soldier ~= nil then
+        phys.lastSoldier = soldier
+    end
+    if phys.anchorX == nil then
+        phys.anchorX, phys.anchorY, phys.anchorZ = feet.x, feet.y, feet.z
+        phys.floorY = feet.y
+        phys.pendingMove = false
+        phys.pendingDt = 0.0
+        return
+    end
+    local dt = math.min(phys.pendingDt or 0.0, PHYS_STUCK.DT_CAP)
+    local jumping = (state.jumpCooldown or 0.0) > 0.45 or (state.vaultHoldTimer or 0.0) > 0.0
+    local dyFloor = math.abs(feet.y - (phys.floorY or feet.y))
+    if dyFloor >= FLOOR_MISMATCH_DY and not jumping then
+        phys.floorChangeSec = (phys.floorChangeSec or 0.0) + (dt > 0 and dt or 0.05)
+        if phys.floorChangeSec >= PHYS_STUCK.FLOOR_CONFIRM_SEC then
+            resetPhysState(phys, true, true)
+            phys.anchorX, phys.anchorY, phys.anchorZ = feet.x, feet.y, feet.z
+            phys.floorY = feet.y
+            clearNavLiftCache(bot)
+            if Steering.OnPhysicalTrapped then
+                Steering.OnPhysicalTrapped(bot, false)
+            end
+            return
+        end
+    else
+        phys.floorChangeSec = 0.0
+    end
+    local adx, adz = feet.x - phys.anchorX, feet.z - phys.anchorZ
+    local adSq = adx * adx + adz * adz
+    if adSq > (phys.maxExcursionSq or 0.0) then
+        phys.maxExcursionSq = adSq
+    end
+    if adSq >= PHYS_STUCK.MOVED_EVIDENCE_SQ and (phys.stage or 0) == 0 then
+        phys.hasMoved = true
+    end
+    if adSq > PHYS_STUCK.LEAVE_DIST_SQ then
+        if phys.pendingMove then
+            phys.escapeMoveSec = (phys.escapeMoveSec or 0.0) + dt
+        end
+        if (phys.stage or 0) == 0 then
+            phys.anchorX, phys.anchorY, phys.anchorZ = feet.x, feet.y, feet.z
+            phys.floorY = feet.y
+            phys.maxExcursionSq = 0.0
+            phys.windowMoveSec = 0.0
+            phys.stalledWindows = 0
+            phys.escapeMoveSec = 0.0
+            phys.hasMoved = true
+            clearNavLiftCache(bot)
+            phys.pendingMove = false
+            phys.pendingDt = 0.0
+            return
+        elseif (phys.escapeMoveSec or 0.0) >= PHYS_STUCK.LEAVE_MOVE_SEC or adSq >= PHYS_STUCK.LEAVE_FAR_SQ then
+            resetPhysState(phys, true, true)
+            phys.anchorX, phys.anchorY, phys.anchorZ = feet.x, feet.y, feet.z
+            phys.floorY = feet.y
+            clearNavLiftCache(bot)
+            if Steering.OnPhysicalTrapped then
+                Steering.OnPhysicalTrapped(bot, false)
+            end
+            return
+        end
+    else
+        phys.escapeMoveSec = 0.0
+    end
+    local u = phys.unwedge
+    if u and u.active then
+        local udx, udz = feet.x - u.startX, feet.z - u.startZ
+        if (udx * udx + udz * udz) >= PHYS_STUCK.UNWEDGE_DONE_DIST_SQ then
+            u.active = false
+            u.wantPoseEdge = true
+            u.triedMask = 0
+            u.pendingProbe = false
+            phys.backoffIdx = 0
+            phys.nextRetryAt = 0.0
+        end
+    end
+    if phys.pendingMove and dt > 0 then
+        phys.windowMoveSec = (phys.windowMoveSec or 0.0) + dt
+        if phys.windowMoveSec >= PHYS_STUCK.WINDOW_SEC then
+            if (phys.maxExcursionSq or 0.0) < PHYS_STUCK.MAX_EXCURSION_SQ then
+                phys.stalledWindows = (phys.stalledWindows or 0) + 1
+                phys.windowMoveSec = 0.0
+                phys.maxExcursionSq = adSq
+                if (phys.stage or 0) == 0 and phys.stalledWindows >= PHYS_STUCK.SUSPECT_WINDOWS then
+                    phys.stage = 1
+                    phys.eventId = (phys.eventId or 0) + 1
+                    phys.hasMoved = false
+                    if u then
+                        u.triedMask = 0
+                        u.hadOrdinaryRecovery = (state.stuckStreak or 0) >= 1 or (state.backtrackTimer or 0) > 0
+                    end
+                    if Steering.OnPhysicalTrapped then
+                        Steering.OnPhysicalTrapped(bot, true, PHYS_STUCK.TRAPPED_TTL)
+                    end
+                elseif phys.stage == 1 and (phys.stalledWindows >= PHYS_STUCK.CONFIRM_WINDOWS or (u and u.hadOrdinaryRecovery)) then
+                    phys.stage = 2
+                    if u and not u.active and now >= (phys.nextRetryAt or 0.0) then
+                        u.pendingProbe = true
+                    end
+                    if Steering.OnPhysicalTrapped then
+                        Steering.OnPhysicalTrapped(bot, true, PHYS_STUCK.TRAPPED_TTL)
+                    end
+                elseif phys.stage >= 2 then
+                    if u and not u.active and now >= (phys.nextRetryAt or 0.0) then
+                        u.pendingProbe = true
+                    end
+                    if Steering.OnPhysicalTrapped then
+                        Steering.OnPhysicalTrapped(bot, true, PHYS_STUCK.TRAPPED_TTL)
+                    end
+                end
+            else
+                phys.windowMoveSec = 0.0
+                if (phys.stage or 0) == 0 then
+                    phys.stalledWindows = 0
+                    phys.anchorX, phys.anchorY, phys.anchorZ = feet.x, feet.y, feet.z
+                    phys.floorY = feet.y
+                    phys.maxExcursionSq = 0.0
+                    phys.hasMoved = true
+                else
+                    phys.maxExcursionSq = adSq
+                end
+            end
+        end
+    end
+    phys.pendingMove = false
+    phys.pendingDt = 0.0
+end
+
+local function resolveHorizontalBasis(transform)
+    local f = transform and transform.forward
+    local fx, fz = f and f.x or 0.0, f and f.z or 1.0
+    local fl = math.sqrt(fx * fx + fz * fz)
+    if fl > 1e-3 then
+        fx, fz = fx / fl, fz / fl
+    else
+        fx, fz = 0.0, 1.0
+    end
+    local r = transform and transform.right
+    local rx, rz
+    if r then
+        rx, rz = r.x, r.z
+        local rl = math.sqrt(rx * rx + rz * rz)
+        if rl > 1e-3 then
+            rx, rz = rx / rl, rz / rl
+        else
+            rx, rz = fz, -fx
+        end
+    else
+        rx, rz = fz, -fx
+    end
+    return fx, fz, rx, rz
+end
+
+function Steering.RecordExecutedMove(bot, soldier, transform, deltaTime, validFootMove, fromBotUpdate)
+    local state = bot and bot.steer
+    if not state then
+        return
+    end
+    local phys = ensurePhys(state)
+    if fromBotUpdate then
+        phys.botUpdateActive = true
+    end
+    local move = bot.move
+    local fwd = move and (move.forward or 0.0) or 0.0
+    local str = move and (move.strafe or 0.0) or 0.0
+    local mag = math.abs(fwd) + math.abs(str)
+    local dt = math.min(deltaTime or 0.0, PHYS_STUCK.DT_CAP)
+    local wx, wz, wlen = 0.0, 0.0, 0.0
+    if mag > 0.1 and transform then
+        local fx, fz, rx, rz = resolveHorizontalBasis(transform)
+        wx = fx * fwd - rx * str
+        wz = fz * fwd - rz * str
+        wlen = math.sqrt(wx * wx + wz * wz)
+    end
+    local u = phys.unwedge
+    if u and u.active then
+        local aborted = (not validFootMove) or (move and move.prone == true) or mag <= 0.1 or wlen <= 1e-3
+        if not aborted then
+            local dot = (wx * u.dirX + wz * u.dirZ) / wlen
+            if dot <= 0.25 then
+                aborted = true
+            end
+        end
+        if aborted then
+            u.active = false
+            u.wantPoseEdge = true
+        else
+            u.executedTicks = (u.executedTicks or 0) + 1
+            u.elapsed = (u.elapsed or 0.0) + dt
+            local crouched = (soldier == nil)
+                or (CharacterPoseType ~= nil and soldier.pose == CharacterPoseType.CharacterPoseType_Crouch)
+            if crouched then
+                u.poseElapsed = (u.poseElapsed or 0.0) + dt
+            end
+        end
+    end
+    if state.backtrackTimer > 0 and state.backtrackTo ~= nil and not state.backtrackWater
+        and validFootMove and wlen > 1e-3 then
+        local bx, bz = phys.backtrackDirX or 0.0, phys.backtrackDirZ or 0.0
+        if bx == 0.0 and bz == 0.0 and state.backtrackFrom ~= nil then
+            local dx = state.backtrackTo.x - state.backtrackFrom.x
+            local dz = state.backtrackTo.z - state.backtrackFrom.z
+            local bl = math.sqrt(dx * dx + dz * dz)
+            if bl > 1e-3 then
+                bx, bz = dx / bl, dz / bl
+            end
+        end
+        if (bx ~= 0.0 or bz ~= 0.0) and ((wx * bx + wz * bz) / wlen) > 0.25 then
+            phys.backtrackExecTicks = (phys.backtrackExecTicks or 0) + 1
+        end
+    end
+    phys.pendingMove = validFootMove == true and mag > 0.1
+    phys.pendingDt = dt
+end
+
 -- Per-bot steering state.
 local function newState()
     return {
@@ -241,9 +830,16 @@ local function newState()
         backtrackStartX = nil,
         backtrackStartZ = nil,
         lastBacktrackCrumb = nil,
+        lastBacktrackTarget = nil,
         lastBacktrackFrom = nil,
         lastBacktrackEndAt = -1e9,
         failedCrumbs = nil,
+        crumbProbeCursor = nil,
+        crumbProbeAnchorX = nil,
+        crumbProbeAnchorY = nil,
+        crumbProbeAnchorZ = nil,
+        crumbProbeLen = 0,
+        crumbProbeAt = -1e9,
         swimBacktrackUntil = nil,
         crumbs = {},
         turnSlowTime = 0.0,
@@ -257,6 +853,7 @@ local function newState()
         stairAdvanceIndex = 0,
         water = Water.NewState(),
         doorTimer = 0.0,
+        doorActionAt = -1e9,
         windowTimer = 0.0,      -- > 0: leaving a building through a window (windowWall, outward windowDirX / Z)
         windowWall = nil,
         windowDirX = 0.0,
@@ -269,6 +866,7 @@ local function newState()
         vaultHoldTimer = 0.0,   -- > 0: holding EIAJump+EIAVault briefly so Frostbite enters mantle reliably
         vaultCommit = nil,      -- tracks progress after a smart vault to avoid re-jumping unvaultable props
         vaultFailed = nil,      -- per-cell cooldown table for failed smart vaults
+        phys = newPhysState(),
     }
 end
 
@@ -342,7 +940,12 @@ local function noteLongStuck(bot, feet, dx, dz)
         end
     end
     local entryMoving = not (nav and nav.steering and live ~= nil and goalStatic)
+    local phys = ensurePhys(bot.steer)
+    local botId = bot and ((bot.player and bot.player.id) or bot.id) or 0
+    local evId = phys and (phys.eventId or 0) or 0
     local repeated, repeatedStatic, recent = false, false, 0
+    local sameEventRecorded = false
+    local selfEventCounted = false
     for _, spot in ipairs(longStuckSpots) do
         local near = math.sqrt((spot.x - feet.x) ^ 2 + (spot.z - feet.z) ^ 2) < 3
             and math.abs((spot.y or feet.y) - feet.y) < 2.5
@@ -351,18 +954,37 @@ local function noteLongStuck(bot, feet, dx, dz)
             if not spot.moving then
                 repeatedStatic = true
             end
+            if evId > 0 and spot.botId == botId and spot.eventId == evId and spot.moving == entryMoving then
+                sameEventRecorded = true
+            end
         end
-        recent += (near and now - spot.at < 300) and 1 or 0
+        if near and now - spot.at < 300 then
+            if evId > 0 and spot.botId == botId and spot.eventId == evId then
+                if not selfEventCounted then
+                    selfEventCounted = true
+                    recent += 1
+                end
+            else
+                recent += 1
+            end
+        end
     end
-    table.insert(longStuckSpots, { x = feet.x, y = feet.y, z = feet.z, at = now, moving = entryMoving })
-    if #longStuckSpots > 128 then
-        table.remove(longStuckSpots, 1)
+    if not sameEventRecorded then
+        table.insert(longStuckSpots, { x = feet.x, y = feet.y, z = feet.z, at = now, moving = entryMoving, botId = botId, eventId = evId })
+        if #longStuckSpots > 128 then
+            table.remove(longStuckSpots, 1)
+        end
     end
     if not repeated then
         return false
     end
-    -- Feed repeated long-stuck chokepoints into LocalNav's ephemeral danger memory so flanking squads route around them.
-    LocalNav.NoteDangerSpot(bot.player.teamId, feet, 0.75)
+    -- Feed repeated long-stuck chokepoints into LocalNav's ephemeral danger memory at most once per stuck event.
+    if evId == 0 or phys.dangerNotedEvent ~= evId then
+        if evId > 0 then
+            phys.dangerNotedEvent = evId
+        end
+        LocalNav.NoteDangerSpot(bot.player.teamId, feet, 0.75)
+    end
     local chokepoint = recent >= 2
     -- Within 8 m of a static goal itself: the goal is the trouble - on the bad-goal list (it is moved toward the bot).
     if repeatedStatic and goal and goalStatic and goal.x == live.x and goal.y == live.y and goal.z == live.z
@@ -422,8 +1044,18 @@ local function noteLongStuck(bot, feet, dx, dz)
         bot.nav.stuck = true
         return false
     end
+    -- Skip duplicate obstacle marking when no path exists, right after a same-spot lift, or already marked this event.
+    local hasNoPath = nav ~= nil and #nav.path == 0 and (nav.failed or 0) >= 1
+    local alreadyMarkedEvent = evId > 0 and (phys.stage or 0) >= 2 and phys.obstacleMarkedEvent == evId
+    if hasNoPath or alreadyMarkedEvent or justLiftedHere(nav, feet) then
+        bot.nav.stuck = true
+        return false
+    end
     -- (Near an MCOM too: without a mark every re-plan leads back into the same wedge.)
     bot.nav.stuck = true
+    if evId > 0 then
+        phys.obstacleMarkedEvent = evId
+    end
     -- By the water an obstacle mark would lift the water's own block with it: a hard block there instead.
     -- Only place a 10-minute wide chokepoint mark when a real chest-high solid wall is confirmed ahead; knee-high
     -- rubble or snow ridges get a shorter narrow mark so mountain passes do not self-seal.
@@ -573,32 +1205,42 @@ local function pickRecovery(state, feet, dx, dz)
 end
 
 -- Queries NavMesh:FindRandomReachable for a guaranteed reachable open escape spot near `feet`,
--- favoring open corridors that also make progress toward the active navigation goal.
+-- favoring open corridors that also make progress toward the active navigation goal while excluding
+-- directions that recently failed at this anchor before scoring.
 local function findReachableEscape(bot, feet)
     if not NavMesh or not NavMesh.FindRandomReachable then
         return nil
     end
+    local state = bot and bot.steer
     local team = bot and bot.player and bot.player.teamId
     local navGoal = bot and bot.nav and bot.nav.goal
     local goalDist = navGoal and flatDistance(feet, navGoal) or nil
     local chestFrom = vector.create(feet.x, feet.y + CHEST_HEIGHT, feet.z)
     local bestSpot, bestScore = nil, -1e9
+    local fallbackSpot, fallbackScore = nil, -1e9
     for _ = 1, 5 do
         local cand = NavMesh:FindRandomReachable(feet, ESCAPE_REACHABLE_RADIUS, feet)
         if cand and math.abs(cand.y - feet.y) <= ESCAPE_REACHABLE_MAX_DY and not Water.IsDeep(cand)
             and not (team and Game and Game.IsOutsideCombatArea and Game:IsOutsideCombatArea(cand, team)) then
-            local d = flatDistance(cand, feet)
-            if d >= ESCAPE_REACHABLE_MIN_DIST
-                and not anyHit(chestFrom, vector.create(cand.x, cand.y + CHEST_HEIGHT, cand.z)) then
-                local progress = goalDist and (goalDist - flatDistance(cand, navGoal)) or 0.0
-                local score = d + progress * 0.45
-                if score > bestScore then
-                    bestSpot, bestScore = cand, score
+            local hardFailed, softDemoted = Steering.IsEscapeDirFailed(state, feet, cand)
+            if not hardFailed then
+                local d = flatDistance(cand, feet)
+                if d >= ESCAPE_REACHABLE_MIN_DIST
+                    and not anyHit(chestFrom, vector.create(cand.x, cand.y + CHEST_HEIGHT, cand.z)) then
+                    local progress = goalDist and (goalDist - flatDistance(cand, navGoal)) or 0.0
+                    local score = d + progress * 0.45
+                    if not softDemoted then
+                        if score > bestScore then
+                            bestSpot, bestScore = cand, score
+                        end
+                    elseif score > fallbackScore then
+                        fallbackSpot, fallbackScore = cand, score
+                    end
                 end
             end
         end
     end
-    return bestSpot
+    return bestSpot or fallbackSpot
 end
 
 -- Clears any active detour and cancels unexecuted recovery-point accounting so cancelled detours are never marked failed.
@@ -634,7 +1276,7 @@ local function setWorldDetour(state, dx, dz, yaw, duration, minCommit, fromStuck
 end
 
 -- A swimmer without an exit can follow its own trail. Bound the lifetime even if another task takes control.
-local function followTrail(state, feet, point, duration, isCrumb)
+local function followTrail(state, feet, point, duration, isCrumb, kind)
     state.backtrackTo = point
     state.backtrackFrom = feet
     state.backtrackIsCrumb = isCrumb == true
@@ -645,6 +1287,16 @@ local function followTrail(state, feet, point, duration, isCrumb)
     state.progressMark = feet
     state.progressTimer = STUCK_PERIOD
     clearDetour(state)
+    local phys = ensurePhys(state)
+    phys.backtrackExecTicks = 0
+    phys.backtrackKind = kind or (isCrumb and "crumb" or "reachable")
+    local dx, dz = point.x - feet.x, point.z - feet.z
+    local len = math.sqrt(dx * dx + dz * dz)
+    if len > 1e-3 then
+        phys.backtrackDirX, phys.backtrackDirZ = dx / len, dz / len
+    else
+        phys.backtrackDirX, phys.backtrackDirZ = 0.0, 0.0
+    end
     local swimming = state.water.swimming or Water.InWater(feet.x, feet.y, feet.z)
     state.swimBacktrackUntil = swimming and Clock.now + duration or nil
 end
@@ -708,6 +1360,61 @@ function Steering.MarkCrumbFailed(state, point)
     end
 end
 
+-- Unified completion/failure handler for crumb, reachable, radial, and onMesh backtracks (both checkStuck stalls
+-- and Steer expiry/arrival). Only records a direction/crumb failed after movement actually executed without progress.
+function Steering.FinishBacktrack(bot, state, feet, stalled)
+    local phys = ensurePhys(state)
+    local wasWater = state.backtrackWater == true
+    local inWaterNow = state.water ~= nil and (state.water.swimming or Water.InWater(feet.x, feet.y, feet.z))
+    local escapedFar = wasWater and state.backtrackStartX ~= nil
+        and ((feet.x - state.backtrackStartX) ^ 2 + (feet.z - state.backtrackStartZ) ^ 2) >= WATER_BLOCK.ESCAPE_REPLAN_DIST_SQ
+    local from = state.backtrackFrom
+    local to = state.backtrackTo
+    local isCrumb = state.backtrackIsCrumb == true
+    local moveFrom = from or state.progressMark
+    local moved = moveFrom ~= nil and flatDistance(feet, moveFrom) >= STUCK_DISTANCE
+    local minExec = phys.botUpdateActive and 2 or 1
+    local executed = (phys.backtrackExecTicks or 0) >= minExec
+    if not wasWater and not inWaterNow and to ~= nil and from ~= nil then
+        if (stalled or not moved) and executed then
+            if isCrumb then
+                markCrumbFailed(state, to)
+            end
+            Steering.MarkEscapeDirFailed(state, from, to)
+            if phys.unwedge then
+                phys.unwedge.hadOrdinaryRecovery = true
+            end
+        elseif not stalled and moved then
+            state.progressMark = feet
+            state.progressTimer = STUCK_PERIOD
+            state.lastBacktrackCrumb = isCrumb and to or nil
+            state.lastBacktrackTarget = to
+            state.lastBacktrackFrom = from
+            state.lastBacktrackEndAt = Clock.now
+        end
+    end
+    state.backtrackTimer = 0.0
+    state.backtrackTo = nil
+    state.backtrackFrom = nil
+    state.backtrackIsCrumb = false
+    state.backtrackWater = false
+    state.backtrackStartX = nil
+    state.backtrackStartZ = nil
+    state.swimBacktrackUntil = nil
+    phys.backtrackExecTicks = 0
+    phys.backtrackKind = nil
+    phys.backtrackDirX = 0.0
+    phys.backtrackDirZ = 0.0
+    if not stalled then
+        if not wasWater or escapedFar or (state.water.replanTimer or 0) <= 0 then
+            bot.nav.stuck = true
+            if wasWater then
+                state.water.replanTimer = 1.5
+            end
+        end
+    end
+end
+
 local function isBlockedHit(hit)
     return hit ~= false and hit ~= nil and (type(hit) ~= "number" or hit < ESCAPE_OPT.CRUMB_WALKABLE_NY)
 end
@@ -735,19 +1442,36 @@ local function crumbLineClear(feet, point, dist, allowWater)
     return not isBlockedHit(chest) and not isBlockedHit(knee)
 end
 
--- Selects a non-failed breadcrumb for backing out (preferring an unobstructed slope-aware line within a bounded probe
--- budget, falling back to the newest non-failed crumb if all probed crumbs graze an obstacle) and trims newer dead-end
--- crumbs beyond it so subsequent escapes retreat monotonically instead of walking back into the dead-end stub.
+-- Selects a non-failed breadcrumb for backing out. When checkClear is true, only returns a candidate whose
+-- slope-aware clearance probe passed (never falling back to ray-blocked crumbs). Distinguishes hitting the 4-probe
+-- budget from ray-blocked candidates by saving a scan cursor across rounds without pruning unprobed history.
 function Steering.PickEscapeCrumb(state, feet, minDist, maxDist, maxDy, checkClear, fallbackMinDist, fallbackMaxDy, allowWater)
     local crumbs = state and state.crumbs
     if not crumbs or #crumbs == 0 then
         return nil
     end
+    local now = Clock.now
     local inWater = allowWater == true
+    local startCi = #crumbs
+    if checkClear and state.crumbProbeCursor ~= nil and state.crumbProbeAnchorX ~= nil
+        and state.crumbProbeLen == #crumbs
+        and now >= (state.crumbProbeAt or -1e9)
+        and (now - (state.crumbProbeAt or -1e9)) < PHYS_STUCK.CRUMB_CURSOR_TTL
+        and math.abs(feet.y - (state.crumbProbeAnchorY or feet.y)) <= FLOOR_MISMATCH_DY then
+        local adx = feet.x - state.crumbProbeAnchorX
+        local adz = feet.z - state.crumbProbeAnchorZ
+        if adx * adx + adz * adz < PHYS_STUCK.CRUMB_CURSOR_RADIUS_SQ then
+            startCi = math.min(state.crumbProbeCursor, #crumbs)
+            if startCi < 1 then
+                startCi = #crumbs
+            end
+        end
+    end
     local chosenIdx, fallbackClearIdx = nil, nil
-    local firstUnfailedIdx, firstFallbackUnfailedIdx = nil, nil
+    local demotedPrimaryIdx, demotedFallbackIdx = nil, nil
     local probesLeft = checkClear and ESCAPE_OPT.CRUMB_MAX_PROBES or 0
-    for ci = #crumbs, 1, -1 do
+    local budgetHitAt = nil
+    for ci = startCi, 1, -1 do
         local c = crumbs[ci]
         local cd = flatDistance(feet, c)
         local dy = math.abs(c.y - feet.y)
@@ -755,32 +1479,57 @@ function Steering.PickEscapeCrumb(state, feet, minDist, maxDist, maxDy, checkCle
         local inFallback = (not inPrimary) and fallbackMinDist ~= nil
             and cd >= fallbackMinDist and cd < minDist and dy <= (fallbackMaxDy or maxDy)
         if (inPrimary or inFallback) and not isCrumbFailed(state, c) and (inWater or not Water.IsDeep(c)) then
-            if inPrimary and not firstUnfailedIdx then
-                firstUnfailedIdx = ci
-            elseif inFallback and not firstFallbackUnfailedIdx then
-                firstFallbackUnfailedIdx = ci
+            local hardDirFailed, softDirDemoted = false, false
+            if not inWater then
+                hardDirFailed, softDirDemoted = Steering.IsEscapeDirFailed(state, feet, c)
             end
-            local clear = not checkClear
-            if checkClear and probesLeft > 0 then
-                probesLeft -= 1
-                clear = crumbLineClear(feet, c, cd, inWater)
-            end
-            if clear then
-                if inPrimary then
-                    chosenIdx = ci
-                    break
-                elseif not fallbackClearIdx then
-                    fallbackClearIdx = ci
+            if not hardDirFailed then
+                local clear = not checkClear
+                if checkClear then
+                    if probesLeft <= 0 then
+                        budgetHitAt = ci
+                        break
+                    end
+                    probesLeft -= 1
+                    clear = crumbLineClear(feet, c, cd, inWater)
                 end
-            elseif checkClear and probesLeft <= 0 then
-                break
+                if clear then
+                    if inPrimary then
+                        if not softDirDemoted then
+                            chosenIdx = ci
+                            break
+                        elseif not demotedPrimaryIdx then
+                            demotedPrimaryIdx = ci
+                        end
+                    elseif not softDirDemoted then
+                        if not fallbackClearIdx then
+                            fallbackClearIdx = ci
+                        end
+                    elseif not demotedFallbackIdx then
+                        demotedFallbackIdx = ci
+                    end
+                elseif checkClear and probesLeft <= 0 and ci > 1 then
+                    budgetHitAt = ci - 1
+                    break
+                end
             end
         end
     end
-    local pickIdx = chosenIdx or fallbackClearIdx or firstUnfailedIdx or firstFallbackUnfailedIdx
+    local pickIdx = chosenIdx or fallbackClearIdx or demotedPrimaryIdx or demotedFallbackIdx
     if not pickIdx then
+        if checkClear and budgetHitAt ~= nil and budgetHitAt >= 1 then
+            state.crumbProbeCursor = budgetHitAt
+            state.crumbProbeAnchorX = feet.x
+            state.crumbProbeAnchorY = feet.y
+            state.crumbProbeAnchorZ = feet.z
+            state.crumbProbeLen = #crumbs
+            state.crumbProbeAt = now
+        else
+            state.crumbProbeCursor = nil
+        end
         return nil
     end
+    state.crumbProbeCursor = nil
     local picked = crumbs[pickIdx]
     for i = #crumbs, pickIdx + 1, -1 do
         table.remove(crumbs, i)
@@ -815,26 +1564,20 @@ local function checkStuck(bot, state, feet, dx, dz, distance, trustPath, goalDx,
     )
     if noProgress then
         if backtracking then
-            -- Stalled while backing out: retire failed dry-land breadcrumbs and abort backtrack so detours are not
-            -- cleared on the next tick (keep canal entry crumbs for swimmers escalating from 2.2 s to 5.0 s retreat).
-            if state.backtrackIsCrumb and not (state.water.swimming or Water.InWater(feet.x, feet.y, feet.z)) then
-                markCrumbFailed(state, state.backtrackTo)
-            end
-            state.backtrackTimer = 0.0
-            state.backtrackTo = nil
-            state.backtrackFrom = nil
-            state.backtrackIsCrumb = false
-            state.backtrackWater = false
-            state.backtrackStartX = nil
-            state.backtrackStartZ = nil
-            state.swimBacktrackUntil = nil
-        elseif state.lastBacktrackCrumb ~= nil and state.lastBacktrackFrom ~= nil
+            -- Stalled while backing out: run unified completion/failure handler (retires failed crumbs and directions
+            -- only when movement actually executed, and aborts backtrack cleanly).
+            Steering.FinishBacktrack(bot, state, feet, true)
+        elseif state.lastBacktrackTarget ~= nil and state.lastBacktrackFrom ~= nil
             and Clock.now - (state.lastBacktrackEndAt or -1e9) < ESCAPE_OPT.CRUMB_RETURN_WINDOW
             and flatDistance(feet, state.lastBacktrackFrom) < ESCAPE_OPT.CRUMB_RETURN_RADIUS
             and math.abs(feet.y - state.lastBacktrackFrom.y) <= ESCAPE_OPT.CRUMB_FAIL_MAX_DY then
-            -- Backed out along a breadcrumb and ended right back at the same stuck spot: retire that crumb.
-            markCrumbFailed(state, state.lastBacktrackCrumb)
+            -- Backed out and ended right back at the same stuck spot: retire that crumb and world direction.
+            if state.lastBacktrackCrumb ~= nil then
+                markCrumbFailed(state, state.lastBacktrackCrumb)
+            end
+            Steering.MarkEscapeDirFailed(state, state.lastBacktrackFrom, state.lastBacktrackTarget)
             state.lastBacktrackCrumb = nil
+            state.lastBacktrackTarget = nil
             state.lastBacktrackFrom = nil
         end
         local goalDy = state.steerGoalY and state.steerGoalY - feet.y or 0
@@ -966,10 +1709,22 @@ local function checkStuck(bot, state, feet, dx, dz, distance, trustPath, goalDx,
                 state.jumpCooldown = jumpCd
             end
         end
+        local phys = ensurePhys(state)
+        if phys.unwedge then
+            phys.unwedge.hadOrdinaryRecovery = true
+            if (phys.stage or 0) >= 1 and not phys.unwedge.active and Clock.now >= (phys.nextRetryAt or 0.0) then
+                phys.unwedge.pendingProbe = true
+            end
+        end
         bot.nav.stuck = true
         local hasNoPath = bot.nav ~= nil and #bot.nav.path == 0 and (bot.nav.failed or 0) >= 1
-        if stuckKind == "blocked" and not hasNoPath then
+        local evId = phys.eventId or 0
+        local softAlreadyMarked = evId > 0 and (phys.stage or 0) >= 2 and phys.softBlockedEvent == evId
+        if stuckKind == "blocked" and not hasNoPath and not softAlreadyMarked and not justLiftedHere(bot.nav, feet) then
             NavMesh:MarkBlocked(feet + vector.create(probeDx * 1.5, 0, probeDz * 1.5), 1.0, 20)
+            if evId > 0 then
+                phys.softBlockedEvent = evId
+            end
         end
         Stats.Add("stuckMoves")
         -- Caught on an open gate's leaf, perhaps: the door step (Steering.DoorStep, after all movement) closes it and
@@ -982,21 +1737,24 @@ local function checkStuck(bot, state, feet, dx, dz, distance, trustPath, goalDx,
         else
             state.stuckStreak = nextStreak
             if state.stuckStreak == 2 and state.backtrackTimer <= 0 then
-                if stuckKind ~= "traffic" and LocalNav.NoteChokeSpot then
+                if stuckKind ~= "traffic" and LocalNav.NoteChokeSpot and (evId == 0 or phys.chokeNotedEvent ~= evId) then
+                    if evId > 0 then
+                        phys.chokeNotedEvent = evId
+                    end
                     LocalNav.NoteChokeSpot(bot.player and bot.player.teamId, feet, CHOKE_STREAK_WEIGHT)
                 end
                 -- Already failed one recovery at this pocket: pull back along own recent trail before wedging into a longStuck.
                 local inWaterNow = state.water.swimming or Water.InWater(feet.x, feet.y, feet.z)
                 local bestCrumb = Steering.PickEscapeCrumb(state, feet, 3.5, 10.0, 2.2, true, 2.2, 1.8, inWaterNow)
                 if bestCrumb then
-                    followTrail(state, feet, bestCrumb, TRAIL_BACKTRACK_TIME, true)
+                    followTrail(state, feet, bestCrumb, TRAIL_BACKTRACK_TIME, true, "crumb")
                     if waterHeld then
                         state.backtrackWater = true
                     end
                 elseif not triedReachEscape then
                     local reachEscape = findReachableEscape(bot, feet)
                     if reachEscape then
-                        followTrail(state, feet, reachEscape, TRAIL_BACKTRACK_TIME, false)
+                        followTrail(state, feet, reachEscape, TRAIL_BACKTRACK_TIME, false, "reachable")
                         Stats.Add("recoveryReachableEscape")
                     end
                 end
@@ -1025,7 +1783,10 @@ local function checkStuck(bot, state, feet, dx, dz, distance, trustPath, goalDx,
                 local redirectDropped = false
                 if stuckKind ~= "traffic" then
                     redirectDropped = noteLongStuck(bot, feet, probeDx, probeDz)
-                    if not redirectDropped and LocalNav.NoteChokeSpot then
+                    if not redirectDropped and LocalNav.NoteChokeSpot and (evId == 0 or phys.chokeNotedEvent ~= evId) then
+                        if evId > 0 then
+                            phys.chokeNotedEvent = evId
+                        end
                         LocalNav.NoteChokeSpot(bot.player and bot.player.teamId, feet, CHOKE_LONG_STUCK_WEIGHT)
                     end
                 end
@@ -1179,6 +1940,7 @@ function Steering.DoorStep(bot, transform, deltaTime)
     if state.doorStuck then
         state.doorStuck = false
         if Doors.Reswing(bot, feet) then
+            state.doorActionAt = Clock.now
             state.doorTimer = 0      -- reopen (the other way) as soon as it has swung shut
             clearDetour(state)       -- keep walking at the doorway, not off on a detour
             state.progressMark = nil -- waiting for the door to swing is not "stuck"
@@ -1189,6 +1951,7 @@ function Steering.DoorStep(bot, transform, deltaTime)
         local forward = transform.forward
         local length = math.sqrt(forward.x ^ 2 + forward.z ^ 2)
         if length > 1e-3 and Doors.OpenAhead(bot, feet, forward.x / length, forward.z / length) then
+            state.doorActionAt = Clock.now
             state.progressMark = nil
         end
     end
@@ -1252,6 +2015,151 @@ local function canAdvanceStairStraight(state, feet, nextWp)
     return false
 end
 
+-- Probes at most one untried short crouch-unwedge direction (reverse first, then unfailed sides, max 3) and
+-- activates the short crouch-unwedge action if safe; advances backoff when all 3 directions fail.
+local function stepUnwedgeProbe(bot, state, phys, transform, feet)
+    local u = phys.unwedge
+    local fx, fz, rx, rz = resolveHorizontalBasis(transform)
+    local sideSign = state.recoverySide or (math.random() < 0.5 and -1 or 1)
+    state.recoverySide = sideSign
+    local mask = u.triedMask or 0
+    local candBit, candKind, candX, candZ = nil, nil, 0.0, 0.0
+    if mask % 2 == 0 then
+        candBit, candKind, candX, candZ = 1, "reverse", -fx, -fz
+    elseif math.floor(mask / 2) % 2 == 0 then
+        candBit = 2
+        if sideSign > 0 then
+            candKind, candX, candZ = "strafeLeft", -rx, -rz
+        else
+            candKind, candX, candZ = "strafeRight", rx, rz
+        end
+    elseif math.floor(mask / 4) % 2 == 0 then
+        candBit = 4
+        if sideSign > 0 then
+            candKind, candX, candZ = "strafeRight", rx, rz
+        else
+            candKind, candX, candZ = "strafeLeft", -rx, -rz
+        end
+    else
+        u.triedMask = 0
+        u.pendingProbe = false
+        return false
+    end
+    u.triedMask = mask + candBit
+    local hardFailed = isEscapeDirFailedVec(phys, feet, candX, candZ)
+    local ok = not hardFailed and LocalNav.ProbeCrouchUnwedge ~= nil
+        and LocalNav.ProbeCrouchUnwedge(bot, feet, candX, candZ, PHYS_STUCK.UNWEDGE_STEP_LEN)
+    if ok then
+        u.active = true
+        u.kind = candKind
+        u.dirX = candX
+        u.dirZ = candZ
+        u.startX = feet.x
+        u.startY = feet.y
+        u.startZ = feet.z
+        u.elapsed = 0.0
+        u.poseElapsed = 0.0
+        u.executedTicks = 0
+        u.wantPoseEdge = true
+        u.pendingProbe = false
+        clearDetour(state)
+        state.jumpCooldown = math.max(state.jumpCooldown or 0.0, 0.8)
+        Stats.Add("crouchUnwedgeStarts")
+        return true
+    end
+    if u.triedMask >= 7 then
+        phys.backoffIdx = math.min((phys.backoffIdx or 0) + 1, #PHYS_STUCK.BACKOFF_STEPS)
+        phys.nextRetryAt = Clock.now + PHYS_STUCK.BACKOFF_STEPS[phys.backoffIdx]
+        u.triedMask = 0
+        u.pendingProbe = false
+        if Steering.OnPhysicalTrapped then
+            Steering.OnPhysicalTrapped(bot, true, PHYS_STUCK.TRAPPED_TTL)
+        end
+    end
+    return false
+end
+
+-- Manages the mutually exclusive short crouch-unwedge / reverse / strafe escape on confirmed physical wedge:
+-- completes/fails active actions, probes at most one untried direction per tick, and writes crouch + world-projected
+-- movement inputs at Steering.Steer's normal move write so Bot:Update separation/bounds/water/combat/melee still run.
+local function runUnwedgeStep(bot, state, transform, feet, deltaTime, keepView, canUnwedge)
+    local phys = ensurePhys(state)
+    local u = phys.unwedge
+    if not u then
+        return false
+    end
+    if u.active then
+        if not canUnwedge then
+            u.active = false
+            u.wantPoseEdge = true
+        else
+            local udx, udz = feet.x - u.startX, feet.z - u.startZ
+            local uDist = math.sqrt(udx * udx + udz * udz)
+            if uDist >= PHYS_STUCK.UNWEDGE_STEP_LEN
+                or (u.poseElapsed or 0.0) >= PHYS_STUCK.UNWEDGE_DURATION
+                or (u.elapsed or 0.0) >= PHYS_STUCK.UNWEDGE_MAX_TIMEOUT then
+                u.active = false
+                u.wantPoseEdge = true
+                local minExec = phys.botUpdateActive and 2 or 1
+                if uDist < PHYS_STUCK.UNWEDGE_FAIL_DIST and (u.executedTicks or 0) >= minExec then
+                    markEscapeDirFailedVec(phys, u.startX, u.startY, u.startZ, u.dirX, u.dirZ)
+                    Stats.Add("crouchUnwedgeFailed")
+                    if (u.triedMask or 0) >= 7 then
+                        phys.backoffIdx = math.min((phys.backoffIdx or 0) + 1, #PHYS_STUCK.BACKOFF_STEPS)
+                        phys.nextRetryAt = Clock.now + PHYS_STUCK.BACKOFF_STEPS[phys.backoffIdx]
+                        u.triedMask = 0
+                        u.pendingProbe = false
+                        if Steering.OnPhysicalTrapped then
+                            Steering.OnPhysicalTrapped(bot, true, PHYS_STUCK.TRAPPED_TTL)
+                        end
+                    else
+                        u.pendingProbe = true
+                        u.cooldownUntil = Clock.now + PHYS_STUCK.UNWEDGE_COOLDOWN
+                    end
+                elseif uDist >= PHYS_STUCK.UNWEDGE_FAIL_DIST then
+                    phys.backoffIdx = 0
+                    phys.nextRetryAt = 0.0
+                    u.triedMask = 0
+                    u.pendingProbe = false
+                    Stats.Add("crouchUnwedgeMoved")
+                end
+            end
+        end
+    end
+    if not u.active and canUnwedge and u.pendingProbe
+        and ((phys.stage or 0) >= 2 or ((phys.stage or 0) >= 1 and u.hadOrdinaryRecovery))
+        and Clock.now >= (phys.nextRetryAt or 0.0) and Clock.now >= (u.cooldownUntil or 0.0) then
+        stepUnwedgeProbe(bot, state, phys, transform, feet)
+    end
+    if not u.active then
+        return false
+    end
+    state.steerGoalY = nil
+    state.jumpCooldown -= deltaTime
+    local fx, fz, rx, rz = resolveHorizontalBasis(transform)
+    Steering.EnsureView(bot, transform)
+    if not keepView then
+        local step = TURN_RATE * deltaTime
+        state.viewPitch += math.clamp(-state.viewPitch, -step, step)
+    end
+    local move = bot.move
+    move.forward = math.clamp(u.dirX * fx + u.dirZ * fz, -1.0, 1.0)
+    move.strafe = math.clamp(-(u.dirX * rx + u.dirZ * rz), -1.0, 1.0)
+    move.sprint = false
+    move.jump = false
+    move.prone = false
+    move.crouch = false
+    state.sprinting = false
+    bot.wantCrouch = true
+    state.lastMoveDirX = u.dirX
+    state.lastMoveDirZ = u.dirZ
+    checkCeiling(bot, state, feet, fx, fz, deltaTime, false)
+    if not phys.botUpdateActive then
+        Steering.RecordExecutedMove(bot, nil, transform, deltaTime, true, false)
+    end
+    return true
+end
+
 -- Steers the bot toward (goal.x, goal.z) for this tick, writing bot.move (forward, strafe, sprint, jump) and the view.
 -- `transform` is the soldier's worldTransform. trustPath: the point is on a navmesh path (short probes, brief detours).
 -- `opts`: optional table ({ boundsReturn = true, keepView = true }) or boolean `true` for bounds return.
@@ -1264,6 +2172,9 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath,
         state.water.replanTimer = math.max(0.0, state.water.replanTimer - deltaTime)
     end
     local feet = transform.trans
+    if not (state.phys and state.phys.botUpdateActive) then
+        Steering.SettlePhysicalProgress(bot, nil, feet)
+    end
     if not trustPath then
         state.onStairs = false
     end
@@ -1328,36 +2239,7 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath,
     if allowBacktrack and not exit and not windowMode and state.backtrackTimer > 0 then
         state.backtrackTimer -= deltaTime
         if not state.backtrackTo or flatDistance(feet, state.backtrackTo) < 1 or state.backtrackTimer <= 0 then
-            local wasWaterBacktrack = state.backtrackWater == true
-            local escapedFar = wasWaterBacktrack and state.backtrackStartX ~= nil
-                and ((feet.x - state.backtrackStartX) ^ 2 + (feet.z - state.backtrackStartZ) ^ 2) >= WATER_BLOCK.ESCAPE_REPLAN_DIST_SQ
-            local moveFrom = state.backtrackFrom or state.progressMark
-            if not wasWaterBacktrack and moveFrom ~= nil
-                and flatDistance(feet, moveFrom) >= STUCK_DISTANCE then
-                -- Completed real escape movement: reset the progress window from the new spot so inCulDeSac does not
-                -- immediately count the retreat itself as no forward progress.
-                state.progressMark = feet
-                state.progressTimer = STUCK_PERIOD
-            end
-            if not wasWaterBacktrack and state.backtrackIsCrumb and state.backtrackTo then
-                state.lastBacktrackCrumb = state.backtrackTo
-                state.lastBacktrackFrom = state.backtrackFrom
-                state.lastBacktrackEndAt = Clock.now
-            end
-            state.backtrackTimer = 0
-            state.backtrackTo = nil
-            state.backtrackFrom = nil
-            state.backtrackIsCrumb = false
-            state.backtrackWater = false
-            state.backtrackStartX = nil
-            state.backtrackStartZ = nil
-            state.swimBacktrackUntil = nil
-            if not wasWaterBacktrack or escapedFar or (state.water.replanTimer or 0) <= 0 then
-                bot.nav.stuck = true -- there: re-plan from open ground
-                if wasWaterBacktrack then
-                    state.water.replanTimer = 1.5
-                end
-            end
+            Steering.FinishBacktrack(bot, state, feet, false)
         else
             backtracking = true
             goalX, goalZ = state.backtrackTo.x, state.backtrackTo.z
@@ -1375,6 +2257,10 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath,
         state.backtrackStartX = nil
         state.backtrackStartZ = nil
         state.swimBacktrackUntil = nil
+        if state.phys then
+            state.phys.backtrackExecTicks = 0
+            state.phys.backtrackKind = nil
+        end
     end
 
     local doorAlignActive, nearDoor = false, false
@@ -1809,6 +2695,13 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath,
         Stats.Add("navStairTicks")
     end
 
+    local canUnwedge = not boundsReturn and not exit and not windowMode and not backtracking and not onStairs
+        and state.dropVaultTimer <= 0 and not state.water.swimming and not state.water.crossing
+        and not nearDoor and not keepView and not bot.move.prone
+    if runUnwedgeStep(bot, state, transform, feet, deltaTime, keepView, canUnwedge) then
+        return
+    end
+
     -- (No "climb step" block for tall path steps: it closed real ways up. The stuck handling jumps them.)
 
     -- Multi-band smart vault check runs BEFORE CHEST_HEIGHT detour so 1.2-1.6 m sandbags/fences and 1.6-2.05 m
@@ -2221,6 +3114,11 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath,
     end
 
     checkCeiling(bot, state, feet, dx, dz, deltaTime, onStairs)
+    if not (state.phys and state.phys.botUpdateActive) then
+        local validMove = not boundsReturn and not state.water.swimming and not state.water.crossing
+            and (state.trafficStuckStreak or 0) == 0
+        Steering.RecordExecutedMove(bot, nil, transform, deltaTime, validMove, false)
+    end
 end
 
 -- The Navigator found a window shortcut (Windows.Across): out through `wall` along (dx, dz), up to 6 s. `key` marks
@@ -2240,6 +3138,7 @@ function Steering.TakeWindow(bot, wall, dx, dz, key, window)
     state.backtrackStartX = nil
     state.backtrackStartZ = nil
     state.swimBacktrackUntil = nil
+    Steering.CancelUnwedge(bot)
 end
 
 -- A new soldier: clear all per-life movement overrides, stuck counters, and water state; view is read from the new body.
@@ -2271,10 +3170,26 @@ function Steering.Reset(bot)
     state.backtrackStartX = nil
     state.backtrackStartZ = nil
     state.lastBacktrackCrumb = nil
+    state.lastBacktrackTarget = nil
     state.lastBacktrackFrom = nil
     state.lastBacktrackEndAt = -1e9
     if state.failedCrumbs then
         table.clear(state.failedCrumbs)
+    end
+    state.crumbProbeCursor = nil
+    state.crumbProbeAnchorX = nil
+    state.crumbProbeAnchorY = nil
+    state.crumbProbeAnchorZ = nil
+    state.crumbProbeLen = 0
+    state.crumbProbeAt = -1e9
+    state.doorActionAt = -1e9
+    if state.phys then
+        resetPhysState(state.phys, false, false)
+    else
+        state.phys = newPhysState()
+    end
+    if Steering.OnPhysicalTrapped then
+        Steering.OnPhysicalTrapped(bot, false)
     end
     state.swimBacktrackUntil = nil
     state.detourTimer = 0.0

@@ -466,9 +466,11 @@ function Navigator.NearestMeshAtLevel(position)
     return nil
 end
 
--- Trapped-bot registry (playerId -> Clock.now expiry): prevents BotSpawner.besideTeammate from spawning fresh
--- squadmates onto a teammate currently pinned in a NavMesh dead-end pocket or repeated long-stuck loop.
-local trappedUntil = {}
+-- Trapped-bot registries (playerId -> Clock.now expiry): split between path-failure trapped (cleared by
+-- multi-waypoint ready paths) and physical-stuck trapped (cleared only on real escape, floor change, or reset).
+-- Navigator.IsTrapped returns their union to prevent BotSpawner from spawning squadmates onto pinned bots.
+local pathTrappedUntil = {}
+local physTrappedUntil = {}
 
 local function botPlayerId(bot)
     return bot and (bot.id or (bot.player and bot.player.isValid and bot.player.id)) or nil
@@ -478,16 +480,49 @@ local function markTrapped(bot, duration)
     local pid = botPlayerId(bot)
     if pid then
         local untilT = Clock.now + (duration or 15.0)
-        if untilT > (trappedUntil[pid] or 0) then
-            trappedUntil[pid] = untilT
+        if untilT > (pathTrappedUntil[pid] or 0) then
+            pathTrappedUntil[pid] = untilT
         end
+    end
+end
+
+local function markPhysicalTrapped(bot, duration)
+    local pid = botPlayerId(bot)
+    if pid then
+        local untilT = Clock.now + (duration or 15.0)
+        if untilT > (physTrappedUntil[pid] or 0) then
+            physTrappedUntil[pid] = untilT
+        end
+    end
+end
+
+local function clearPathTrapped(bot)
+    local pid = botPlayerId(bot)
+    if pid then
+        pathTrappedUntil[pid] = nil
+    end
+end
+
+local function clearPhysicalTrapped(bot)
+    local pid = botPlayerId(bot)
+    if pid then
+        physTrappedUntil[pid] = nil
     end
 end
 
 local function clearTrapped(bot)
     local pid = botPlayerId(bot)
     if pid then
-        trappedUntil[pid] = nil
+        pathTrappedUntil[pid] = nil
+        physTrappedUntil[pid] = nil
+    end
+end
+
+Steering.OnPhysicalTrapped = function(bot, trapped, duration)
+    if trapped then
+        markPhysicalTrapped(bot, duration)
+    else
+        clearPhysicalTrapped(bot)
     end
 end
 
@@ -495,8 +530,13 @@ function Navigator.IsTrapped(playerId)
     if not playerId then
         return false
     end
-    local untilT = trappedUntil[playerId]
-    return untilT ~= nil and Clock.now < untilT
+    local now = Clock.now
+    local pt = pathTrappedUntil[playerId]
+    if pt ~= nil and now < pt then
+        return true
+    end
+    local ph = physTrappedUntil[playerId]
+    return ph ~= nil and now < ph
 end
 
 local GOAL_MOVED_REPATH = 6.0
@@ -559,9 +599,12 @@ local DOOR_PLANE_EPSILON = 1e-4 -- m to exclude points on the plane
 local DOOR_SAFE_REACH = 0.5 -- m, minimum clearance after a 1.5 m projection and at most 1 m of snap
 local DOOR_APPROACH_RADIUS = 0.8 -- m from the doorway to steer at the far side
 local RECOVER_OPT = {
-    LIFT_COOLDOWN = 8.0, -- s per-spot cooldown before ClearObstaclesNear runs or skips recovery again
+    LIFT_COOLDOWN = 8.0, -- s per-spot cooldown after ClearObstaclesNear lifts >= 1 obstacle
+    LIFT_EMPTY_COOLDOWN = 2.0, -- s per-spot cooldown after ClearObstaclesNear returns 0
     LIFT_RADIUS = 3.0, -- m horizontal radius grouping repeated obstacle lifts at the same spot
     LIFT_MAX_DY = 2.5, -- m vertical span grouping repeated obstacle lifts at the same spot
+    REPLAN_ANCHOR_SQ = 3.0 * 3.0, -- m^2 anchor radius for physical-stuck replan backoff
+    REPLAN_GOAL_SQ = 4.0 * 4.0, -- m^2 goal match radius for physical-stuck same-goal replan backoff
     OFF_MESH_3D_MIN = 1.0, -- m minimum 3D snap offset (matching navmesh-off log) for dry onMesh pull-in
     OFF_MESH_FLAT_MIN = 0.4, -- m minimum horizontal offset to step squarely onto onMesh
     OFF_MESH_WALKABLE_NY = 0.65, -- minimum hit normal.y treated as walkable slope for onMesh pull-in LOS
@@ -651,6 +694,16 @@ local function clearLevelState(nav)
     nav.doorExitNoneAt = -1e9
     nav.lastLiftPos = nil
     nav.lastLiftAt = -1e9
+    nav.lastEmptyLiftPos = nil
+    nav.lastEmptyLiftAt = -1e9
+    nav.lastLiftPendingCheck = false
+    nav.localBadGoalAt = nil
+    nav.localBadGoalX = nil
+    nav.localBadGoalY = nil
+    nav.localBadGoalZ = nil
+    nav.localBadGoalGoalX = nil
+    nav.localBadGoalGoalY = nil
+    nav.localBadGoalGoalZ = nil
     nav.lastEscapeCrumb = nil
     nav.lastEscapeAt = -1e9
     nav.crumbEscapeDone = false
@@ -720,6 +773,9 @@ local function clearLevelState(nav)
     nav.unreachable = nil
     nav.unreachableOrig = nil
     nav.unreachableMoving = nil
+    nav.unreachableFromX = nil
+    nav.unreachableFromY = nil
+    nav.unreachableFromZ = nil
     nav.pathGoal = nil
     nav.pathFrom = nil
     nav.pathCallerGoal = nil
@@ -765,7 +821,8 @@ end
 -- Level:Loaded: the last level's wall marks (TONGA clears its own with the level).
 function Navigator.ResetMarks()
     recentMarks = {}
-    trappedUntil = {}
+    pathTrappedUntil = {}
+    physTrappedUntil = {}
     clearDoorIgnoreSet()
     levelGen += 1
     LocalNav.Reset()
@@ -833,7 +890,7 @@ local function escapeLineClear(from, to)
     return true
 end
 
-local function armNavigatorBacktrack(bot, st, feet, dest, duration, isCrumb)
+local function armNavigatorBacktrack(bot, st, feet, dest, duration, isCrumb, kind)
     st.backtrackTo = dest
     st.backtrackFrom = feet
     st.backtrackIsCrumb = isCrumb == true
@@ -842,6 +899,18 @@ local function armNavigatorBacktrack(bot, st, feet, dest, duration, isCrumb)
     st.progressMark = feet
     st.progressTimer = RECOVER_OPT.ESCAPE_PROGRESS_PERIOD
     clearSteerDetour(st)
+    local phys = st.phys
+    if phys then
+        phys.backtrackExecTicks = 0
+        phys.backtrackKind = kind or (isCrumb and "crumb" or "reachable")
+        local dx, dz = dest.x - feet.x, dest.z - feet.z
+        local len = math.sqrt(dx * dx + dz * dz)
+        if len > 1e-3 then
+            phys.backtrackDirX, phys.backtrackDirZ = dx / len, dz / len
+        else
+            phys.backtrackDirX, phys.backtrackDirZ = 0.0, 0.0
+        end
+    end
     if bot and bot.nav then
         if isCrumb then
             bot.nav.crumbEscapeDone = true
@@ -885,33 +954,47 @@ local function startEscapeMove(bot, feet, preferOpenFirst)
     if not preferOpenFirst then
         local bestCrumb = pickEscapeCrumb(st, feet)
         if bestCrumb then
-            armNavigatorBacktrack(bot, st, feet, bestCrumb, 3.5, true)
+            armNavigatorBacktrack(bot, st, feet, bestCrumb, 3.5, true, "crumb")
             return true, "crumb"
         end
     end
     -- No usable breadcrumb outside the pocket (or escalating past a prior crumb retreat): prefer
-    -- NavMesh:FindRandomReachable for a guaranteed reachable escape before radial probing.
+    -- NavMesh:FindRandomReachable for a guaranteed reachable escape before radial probing, excluding
+    -- directions that recently failed at this anchor before scoring or early-out.
     local chestFrom = vector.create(feet.x, feet.y + 1.2, feet.z)
     if NavMesh and NavMesh.FindRandomReachable then
         local team = bot and bot.player and bot.player.teamId
         local reachBest, reachDist = nil, 0.0
+        local reachFallback, reachFallbackDist = nil, 0.0
         for _ = 1, 4 do
             local cand = NavMesh:FindRandomReachable(feet, ESCAPE_RANDOM_RADIUS, feet)
             if cand and math.abs(cand.y - feet.y) <= 1.8 and not Water.IsDeep(cand)
                 and not (team and Game and Game.IsOutsideCombatArea and Game:IsOutsideCombatArea(cand, team)) then
-                local sd = flatDistance(cand, feet)
-                if sd >= 3.5 and sd > reachDist
-                    and escapeLineClear(chestFrom, vector.create(cand.x, cand.y + 1.2, cand.z)) then
-                    reachBest, reachDist = cand, sd
-                    if sd >= 6.5 then
-                        break
+                local hardFailed, softDemoted = false, false
+                if Steering.IsEscapeDirFailed then
+                    hardFailed, softDemoted = Steering.IsEscapeDirFailed(st, feet, cand)
+                end
+                if not hardFailed then
+                    local sd = flatDistance(cand, feet)
+                    if sd >= 3.5 and escapeLineClear(chestFrom, vector.create(cand.x, cand.y + 1.2, cand.z)) then
+                        if not softDemoted then
+                            if sd > reachDist then
+                                reachBest, reachDist = cand, sd
+                                if sd >= 6.5 then
+                                    break
+                                end
+                            end
+                        elseif sd > reachFallbackDist then
+                            reachFallback, reachFallbackDist = cand, sd
+                        end
                     end
                 end
             end
         end
-        if reachBest then
+        local chosenReach = reachBest or reachFallback
+        if chosenReach then
             markTrapped(bot, 15.0)
-            armNavigatorBacktrack(bot, st, feet, reachBest, 4.5, false)
+            armNavigatorBacktrack(bot, st, feet, chosenReach, 4.5, false, "reachable")
             Stats.Add("navEscapeReachableBacktracks")
             return true, "reachable"
         end
@@ -919,6 +1002,7 @@ local function startEscapeMove(bot, feet, preferOpenFirst)
     local team = bot and bot.player and bot.player.teamId
     local startAng = math.random() * 6.2831853
     local bestSpot, bestDist = nil, 0.0
+    local fallbackSpot, fallbackDist = nil, 0.0
     for i = 0, 5 do
         local ang = startAng + 1.0471976 * i
         local ux, uz = math.cos(ang), math.sin(ang)
@@ -930,9 +1014,21 @@ local function startEscapeMove(bot, feet, preferOpenFirst)
                 if snap and math.abs(snap.y - feet.y) <= 1.8 and not Water.IsDeep(snap)
                     and math.sqrt((snap.x - tx) ^ 2 + (snap.z - tz) ^ 2) <= ESCAPE_SNAP_MAX_DRIFT
                     and not (team and Game and Game.IsOutsideCombatArea and Game:IsOutsideCombatArea(snap, team)) then
-                    local sd = flatDistance(snap, feet)
-                    if sd >= 3.5 and sd > bestDist then
-                        bestSpot, bestDist = snap, sd
+                    local hardFailed, softDemoted = false, false
+                    if Steering.IsEscapeDirFailed then
+                        hardFailed, softDemoted = Steering.IsEscapeDirFailed(st, feet, snap)
+                    end
+                    if not hardFailed then
+                        local sd = flatDistance(snap, feet)
+                        if sd >= 3.5 then
+                            if not softDemoted then
+                                if sd > bestDist then
+                                    bestSpot, bestDist = snap, sd
+                                end
+                            elseif sd > fallbackDist then
+                                fallbackSpot, fallbackDist = snap, sd
+                            end
+                        end
                     end
                     break
                 end
@@ -942,9 +1038,10 @@ local function startEscapeMove(bot, feet, preferOpenFirst)
             break
         end
     end
-    if bestSpot then
+    local chosenProbe = bestSpot or fallbackSpot
+    if chosenProbe then
         markTrapped(bot, 15.0)
-        armNavigatorBacktrack(bot, st, feet, bestSpot, 3.5, false)
+        armNavigatorBacktrack(bot, st, feet, chosenProbe, 3.5, false, "radial")
         Stats.Add("navEscapeProbeBacktracks")
         return true, "probe"
     end
@@ -952,7 +1049,7 @@ local function startEscapeMove(bot, feet, preferOpenFirst)
         -- Open probes found no exit (e.g. narrow alley): fall back to any older unfailed breadcrumb.
         local olderCrumb = pickEscapeCrumb(st, feet)
         if olderCrumb then
-            armNavigatorBacktrack(bot, st, feet, olderCrumb, 3.5, true)
+            armNavigatorBacktrack(bot, st, feet, olderCrumb, 3.5, true, "crumb")
             return true, "crumb"
         end
     end
@@ -1311,6 +1408,7 @@ local function takeFinished(bot, nav, feet, goal, state, waypoints, finishedOwne
                 from = point
             end
             if #waypoints > 0 and nearestDistance < 12 then
+                nav.lastLiftPendingCheck = false
                 if not repeatDeadEnd then
                     nav.failed = 0
                     if state == "ready" or #waypoints >= 2 then
@@ -1318,7 +1416,7 @@ local function takeFinished(bot, nav, feet, goal, state, waypoints, finishedOwne
                         nav.lastEscapeCrumb = nil
                     end
                     if #waypoints >= 2 then
-                        clearTrapped(bot)
+                        clearPathTrapped(bot)
                     end
                 end
                 nav.path = waypoints
@@ -1389,22 +1487,33 @@ local function takeFinished(bot, nav, feet, goal, state, waypoints, finishedOwne
             feet.x, feet.y, feet.z, onMesh and string.format("navmesh %.1f m off", math.sqrt((onMesh.x - feet.x) ^ 2 + (onMesh.z - feet.z) ^ 2 + (onMesh.y - feet.y) ^ 2))
                 or "off the navmesh", goal.x, goal.y, goal.z, flatDistance(goal, feet)))
         -- No path at all: obstacles blocked by repeated long stucks next to the bot left it no way out - lift them.
-        -- (A parked vehicle's block is renewed within 2 s.)
+        -- Separate cooldowns: 8.0 s after lifting >= 1 obstacle, 2.0 s after an empty scan; only fast-retry when lifted > 0.
+        local now = Clock.now
         local recentLift = nav.lastLiftPos ~= nil
-            and Clock.now - (nav.lastLiftAt or -1e9) < RECOVER_OPT.LIFT_COOLDOWN
+            and now >= (nav.lastLiftAt or -1e9)
+            and now - (nav.lastLiftAt or -1e9) < RECOVER_OPT.LIFT_COOLDOWN
             and flatDistance(feet, nav.lastLiftPos) < RECOVER_OPT.LIFT_RADIUS
             and math.abs(feet.y - nav.lastLiftPos.y) <= RECOVER_OPT.LIFT_MAX_DY
+        local recentEmptyLift = nav.lastEmptyLiftPos ~= nil
+            and now >= (nav.lastEmptyLiftAt or -1e9)
+            and now - (nav.lastEmptyLiftAt or -1e9) < RECOVER_OPT.LIFT_EMPTY_COOLDOWN
+            and flatDistance(feet, nav.lastEmptyLiftPos) < RECOVER_OPT.LIFT_RADIUS
+            and math.abs(feet.y - nav.lastEmptyLiftPos.y) <= RECOVER_OPT.LIFT_MAX_DY
         local fastRetryAfterLift = false
-        if not recentLift then
+        if not recentLift and not recentEmptyLift then
             local lifted = NavMesh:ClearObstaclesNear(feet, 4.0)
             if lifted > 0 then
                 Stats.Add("obstaclesLifted")
                 Log.Limited("lifted", string.format("%s: no path from [%.1f, %.1f, %.1f] - lifting %d blocked obstacle cell(s) near it",
                     bot.name, feet.x, feet.y, feet.z, lifted))
                 nav.lastLiftPos = feet
-                nav.lastLiftAt = Clock.now
+                nav.lastLiftAt = now
+                nav.lastLiftPendingCheck = true
                 nav.retryTimer = 0
                 fastRetryAfterLift = true
+            else
+                nav.lastEmptyLiftPos = feet
+                nav.lastEmptyLiftAt = now
             end
         end
         if not fastRetryAfterLift and onMesh and not Water.IsDeep(onMesh) and (nav.meshRecoverCooldown or 0) <= 0
@@ -1422,14 +1531,15 @@ local function takeFinished(bot, nav, feet, goal, state, waypoints, finishedOwne
                 local ux, uz = (onMesh.x - feet.x) / offD, (onMesh.z - feet.z) / offD
                 local deep = NavMesh:Snap(vector.create(onMesh.x + ux * 1.2, onMesh.y + 0.5, onMesh.z + uz * 1.2))
                 local cand = (deep and not Water.IsDeep(deep) and math.abs(deep.y - onMesh.y) < 1.5) and deep or onMesh
-                if flatDistance(cand, feet) >= 1.0
+                local dirHardFailed = Steering.IsEscapeDirFailed and Steering.IsEscapeDirFailed(bot.steer, feet, cand) or false
+                if not dirHardFailed and flatDistance(cand, feet) >= 1.0
                     and escapeLineClear(vector.create(feet.x, feet.y + 1.2, feet.z), vector.create(cand.x, cand.y + 1.2, cand.z)) then
                     meshDest = cand
                 end
             end
             if meshDest and bot.steer.backtrackTimer <= 0 then
                 -- Off-mesh on a canal embankment or rubble pocket: step squarely inside the nearest visible dry navmesh.
-                armNavigatorBacktrack(bot, bot.steer, feet, meshDest, 2.5, false)
+                armNavigatorBacktrack(bot, bot.steer, feet, meshDest, 2.5, false, "onMesh")
                 nav.meshRecoverCooldown = 5.0
             elseif bot.steer.backtrackTimer <= 0 and nav.failed >= 2 then
                 local repeatAfterCrumb = nav.crumbEscapeDone == true
@@ -1995,11 +2105,12 @@ local function resetTaskNav(nav, bot, taskOwner)
     nav.crumbEscapeDone = false
     nav.lastEscapeCrumb = nil
     nav.lastEscapeAt = -1e9
-    nav.lastLiftPos = nil
-    nav.lastLiftAt = -1e9
     nav.doorExitNonePos = nil
     nav.doorExitNoneAt = -1e9
     if bot and bot.steer then
+        if Steering.OnTaskReset then
+            Steering.OnTaskReset(bot)
+        end
         bot.steer.progressMark = nil
         bot.steer.progressTimer = 0.0
         bot.steer.stuckStreak = 0
@@ -2057,6 +2168,19 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
         resetTaskNav(nav, bot, taskOwner)
     end
     local feet = transform.trans
+    if nav.lastLiftPos ~= nil
+        and (flatDistance(feet, nav.lastLiftPos) >= RECOVER_OPT.LIFT_RADIUS
+            or math.abs(feet.y - nav.lastLiftPos.y) > RECOVER_OPT.LIFT_MAX_DY) then
+        nav.lastLiftPos = nil
+        nav.lastLiftAt = -1e9
+        nav.lastLiftPendingCheck = false
+    end
+    if nav.lastEmptyLiftPos ~= nil
+        and (flatDistance(feet, nav.lastEmptyLiftPos) >= RECOVER_OPT.LIFT_RADIUS
+            or math.abs(feet.y - nav.lastEmptyLiftPos.y) > RECOVER_OPT.LIFT_MAX_DY) then
+        nav.lastEmptyLiftPos = nil
+        nav.lastEmptyLiftAt = -1e9
+    end
     local callerGoal = goal
     -- A goal in or by the game's water, or one bots couldn't reach, onto ground toward the bot (Water.DryGoal).
     goal = Water.DryGoal(bot, feet, goal, moving)
@@ -2377,10 +2501,32 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
     local emptyRetry = #nav.path == 0 and nav.retryTimer <= 0
     local deadEndHoldGoal = #nav.path == 0 and nav.deadEndGoal ~= nil and nav.retryTimer > 0
     local floorLockThrottled = nav.floorLockRetryAt ~= nil and Clock.now < nav.floorLockRetryAt
+    -- Gate repeated same-spot same-goal forced nav.stuck replans while physically wedged in backoff,
+    -- while always collecting in-flight requests above and allowing goal changes, floor changes, bounds, and revives.
+    local phys = bot.steer and bot.steer.phys
+    local isUrgentRevive = bot.revive ~= nil and taskOwner == bot.revive
+    local physBackoffActive = phys ~= nil and (phys.stage or 0) >= 2 and Clock.now < (phys.nextRetryAt or 0.0)
+    local physReplanThrottled = false
+    if physBackoffActive and not goalMoved and not isUrgentRevive and not nav.areaBypass
+        and phys.anchorX ~= nil and phys.replanGoalX ~= nil then
+        local adx, adz = feet.x - phys.anchorX, feet.z - phys.anchorZ
+        local gdx, gdz = goal.x - phys.replanGoalX, goal.z - phys.replanGoalZ
+        if (adx * adx + adz * adz) < RECOVER_OPT.REPLAN_ANCHOR_SQ
+            and math.abs(feet.y - (phys.anchorY or feet.y)) <= FLOOR_MISMATCH_DY
+            and (gdx * gdx + gdz * gdz) < RECOVER_OPT.REPLAN_GOAL_SQ
+            and math.abs(goal.y - (phys.replanGoalY or goal.y)) <= FLOOR_MISMATCH_DY then
+            physReplanThrottled = true
+            nav.stuck = false
+        end
+    end
     local throttled = floorLockThrottled
+        or physReplanThrottled
         or (#nav.path > 0 and not nav.stuck and nav.requestCooldown > 0)
         or (#nav.path == 0 and nav.failed >= 2 and nav.requestCooldown > 0.5)
     if nav.request == 0 and not dryBackoffHold and not throttled and ((goalMoved and not deadEndHoldGoal) or nav.stuck or emptyRetry) then
+        if phys ~= nil and (phys.stage or 0) >= 2 then
+            phys.replanGoalX, phys.replanGoalY, phys.replanGoalZ = goal.x, goal.y, goal.z
+        end
         -- Try reusing a fresh same-objective squad corridor before issuing a redundant NavMesh search.
         local reusedPath, reusedIdx = nil, nil
         local isProbeCall = currentIsProbe

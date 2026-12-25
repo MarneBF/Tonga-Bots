@@ -2186,6 +2186,78 @@ function LocalNav.SeparationRadius(bot, feet)
     return 2.05
 end
 
+local UNWEDGE_PROBE = {
+    DEFAULT_LEN = 1.0, -- m default short crouch-unwedge step length
+    WALL_Y = 0.75, -- m crouch torso ray height
+    HEAD_LOW_Y = 0.35, -- m crouch headroom ray bottom
+    HEAD_HIGH_Y = 1.35, -- m crouch headroom ray top
+    GROUND_TOP_Y = 0.75, -- m ground ray start height
+    GROUND_DROP_Y = 1.25, -- m max drop-off depth below feet for safe crouch step
+    WALKABLE_NY = 0.65, -- minimum hit normal.y treated as walkable slope
+    TEAMMATE_RADIUS_SQ = 0.85 * 0.85, -- m^2 horizontal clearance around nearby teammates
+    SAME_FLOOR_DY = 1.85, -- m vertical band for teammate clearance
+}
+
+-- Batched safety probe for a short crouch-unwedge step along unit (wx, wz): rejects OOB, water, nearby teammates,
+-- vertical walls at crouch height, low crouch ceiling, drop-offs, or unwalkable slopes in one multi-pair raycast.
+function LocalNav.ProbeCrouchUnwedge(bot, feet, wx, wz, stepLen)
+    if not feet or not (RaycastManager and RaycastManager.RaycastHits) then
+        return false
+    end
+    local len = stepLen or UNWEDGE_PROBE.DEFAULT_LEN
+    local midLen = len * 0.5
+    local fx, fy, fz = feet.x, feet.y, feet.z
+    local midX, midZ = fx + wx * midLen, fz + wz * midLen
+    local endX, endZ = fx + wx * len, fz + wz * len
+    local endPos = vec3(endX, fy, endZ)
+    local team = bot and bot.player and bot.player.teamId
+    if team and Game and Game.IsOutsideCombatArea and Game:IsOutsideCombatArea(endPos, team) then
+        return false
+    end
+    if Water then
+        if Water.IsDeep and Water.IsDeep(endPos) then
+            return false
+        end
+        if Water.StepIntoWater and Water.StepIntoWater(feet, wx, wz, endPos, fy, false) then
+            return false
+        end
+    end
+    local peers = team and LocalNav.AlivePeers and LocalNav.AlivePeers(team) or nil
+    if peers then
+        local selfId = bot.player and bot.player.id
+        for i = 1, #peers do
+            local other = peers[i]
+            if other and other.id ~= selfId and not other.inVehicle then
+                local p = other.position
+                local px = p and p.x or other.x
+                local py = p and p.y or other.y
+                local pz = p and p.z or other.z
+                if px and py and pz and math.abs(py - fy) < UNWEDGE_PROBE.SAME_FLOOR_DY then
+                    local mdx, mdz = px - midX, pz - midZ
+                    local edx, edz = px - endX, pz - endZ
+                    if (mdx * mdx + mdz * mdz) < UNWEDGE_PROBE.TEAMMATE_RADIUS_SQ
+                        or (edx * edx + edz * edz) < UNWEDGE_PROBE.TEAMMATE_RADIUS_SQ then
+                        return false
+                    end
+                end
+            end
+        end
+    end
+    local wall, headroom, midGround, endGround = RaycastManager:RaycastHits(HOLD_STRAFE_FLAGS,
+        vec3(fx, fy + UNWEDGE_PROBE.WALL_Y, fz), vec3(endX, fy + UNWEDGE_PROBE.WALL_Y, endZ),
+        vec3(endX, fy + UNWEDGE_PROBE.HEAD_LOW_Y, endZ), vec3(endX, fy + UNWEDGE_PROBE.HEAD_HIGH_Y, endZ),
+        vec3(midX, fy + UNWEDGE_PROBE.GROUND_TOP_Y, midZ), vec3(midX, fy - UNWEDGE_PROBE.GROUND_DROP_Y, midZ),
+        vec3(endX, fy + UNWEDGE_PROBE.GROUND_TOP_Y, endZ), vec3(endX, fy - UNWEDGE_PROBE.GROUND_DROP_Y, endZ),
+        0.98)
+    local wallBlocked = wall ~= false and (type(wall) ~= "number" or wall < UNWEDGE_PROBE.WALKABLE_NY)
+    if wallBlocked or headroom ~= false then
+        return false
+    end
+    local midOk = midGround ~= false and (type(midGround) ~= "number" or midGround >= UNWEDGE_PROBE.WALKABLE_NY)
+    local endOk = endGround ~= false and (type(endGround) ~= "number" or endGround >= UNWEDGE_PROBE.WALKABLE_NY)
+    return midOk and endOk
+end
+
 -- Module-level edge/wall/water safety check for sustained hold-strafes (zero per-tick closures/tables):
 -- blocks strafing into a wall, off a roof/bridge/quay/ship-deck drop-off (> 1.35 m), or into deep water.
 local function isHoldStrafeUnsafe(feet, wx, wz, len)
