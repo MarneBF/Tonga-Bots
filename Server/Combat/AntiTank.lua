@@ -75,6 +75,7 @@ local HUNT_PROGRESS_M = 4.0 -- m closer to spot.pos (or bot displacement while s
 local HUNT_STALL_COOLDOWN = 15.0 -- s before a stalled bot retries hunting the same vehicle
 local HUNT_WATER_RECHECK_S = 0.25 -- s between non-scan deep-water re-checks while a hunted vehicle stays stationary
 local HUNT_WATER_MOVE_SQ = 0.25 -- m^2 vehicle displacement that triggers an immediate non-scan water re-check
+local HUNT_WATER_MOVE_Y = 0.25 -- m vertical displacement that triggers an immediate non-scan water re-check
 local SPOT_RANGE = 120.0 -- m max line-of-sight range to spot enemy armour for team hunt assignment
 local SPOT_MEMORY_S = 12.0 -- s an enemy vehicle stays spotted after the last direct sighting
 local SPOT_RECHECK_S = 2.0 -- s before another teammate re-checks sight on an already-spotted vehicle
@@ -122,6 +123,7 @@ function AntiTank.NewState()
         beaconCooldown = 10 + math.random(0, 19), beaconCheck = nil, -- (a placed beacon looked for 7 s later)
         missile = nil,     -- the launcher's missile data (false: unreadable)
         muzzleBlocks = {}, -- vehicleId -> { [stanceEye] = { entity, tries, blockedAt, retryAt, bx, by, bz, tx, ty, tz } }
+        putAwaySlot = nil, putAwayInHand = false, putAwaySoldier = nil,
         hunt = nil, huntIsBackoff = false, huntSource = nil, hunting = false, -- where it closes in on enemy armour with its launcher (rocket hunt)
     }
 end
@@ -296,6 +298,16 @@ local function isInDeepWater(pos, allowFloat)
     return false
 end
 
+local function clearTable(t)
+    if table.clear then
+        table.clear(t)
+    else
+        for k in pairs(t) do
+            t[k] = nil
+        end
+    end
+end
+
 local function cachedVehicleDeepWater(vehId, entity, pos, allowFloat)
     if vehId == nil then
         return isInDeepWater(pos, allowFloat)
@@ -310,7 +322,7 @@ local function cachedVehicleDeepWater(vehId, entity, pos, allowFloat)
     local deep = isInDeepWater(pos, allowFloat)
     if rec == nil then
         if waterDepthCacheCount >= WATER_CACHE_MAX then
-            waterDepthCache = {}
+            clearTable(waterDepthCache)
             waterDepthCacheCount = 0
         end
         waterDepthCache[vehId] = {
@@ -360,10 +372,15 @@ local function cachedSpotDeepWater(vehId, spot, allowFloat)
     return deep
 end
 
-local function canChaseTarget(bot, pos, team, allowFloat)
-    return not isOutsideCombatArea(pos, team)
-        and not isInDeepWater(pos, allowFloat)
-        and not (bot ~= nil and BadGoals.TargetUnreachable and BadGoals.TargetUnreachable(bot, pos))
+local function canChaseTarget(bot, pos, team, allowFloat, veh)
+    if isOutsideCombatArea(pos, team)
+        or (bot ~= nil and BadGoals.TargetUnreachable and BadGoals.TargetUnreachable(bot, pos)) then
+        return false
+    end
+    if veh ~= nil then
+        return not cachedVehicleDeepWater(veh.id, veh.entity, pos, allowFloat)
+    end
+    return not isInDeepWater(pos, allowFloat)
 end
 
 local function muzzleStanceKey(eyeHeight)
@@ -494,69 +511,60 @@ end
 
 local function validateBackoffGoal(bot, feet, targetPos, awayX, awayZ, cand, team, hasDryMesh)
     if isOutsideCombatArea(cand, team) then
-        return nil, "oob"
+        return nil
     end
     if BadGoals.TargetUnreachable and BadGoals.TargetUnreachable(bot, cand) then
-        return nil, "unreachable"
+        return nil
     end
     if isInDeepWater(cand, true) then
-        return nil, "water"
+        return nil
     end
     local mid = vector.create((feet.x + cand.x) * 0.5, feet.y, (feet.z + cand.z) * 0.5)
-    if isOutsideCombatArea(mid, team) then
-        return nil, "oob"
-    end
-    if isInDeepWater(mid, true) then
-        return nil, "water"
+    if isOutsideCombatArea(mid, team) or isInDeepWater(mid, true) then
+        return nil
     end
     local goal = cand
     if hasDryMesh then
         local snapped = NavMesh:Snap(cand)
         if not snapped then
-            return nil, "mesh"
+            return nil
         end
         local sdx, sdz = snapped.x - cand.x, snapped.z - cand.z
         if (sdx * sdx + sdz * sdz) > HUNT_WATER_DRY_MESH_DIST_SQ
             or math.abs(snapped.y - feet.y) >= HUNT_WATER_DRY_MESH_DY then
-            return nil, "mesh"
+            return nil
         end
         if ((snapped.x - feet.x) * awayX + (snapped.z - feet.z) * awayZ) <= 0.0 then
-            return nil, "mesh"
+            return nil
         end
         local tdx, tdz = snapped.x - targetPos.x, snapped.z - targetPos.z
         if (tdx * tdx + tdz * tdz) <= ROCKET_MIN * ROCKET_MIN then
-            return nil, "mesh"
+            return nil
         end
-        if isOutsideCombatArea(snapped, team) then
-            return nil, "oob"
-        end
-        if BadGoals.TargetUnreachable and BadGoals.TargetUnreachable(bot, snapped) then
-            return nil, "unreachable"
-        end
-        if isInDeepWater(snapped, true) then
-            return nil, "water"
+        if isOutsideCombatArea(snapped, team)
+            or (BadGoals.TargetUnreachable and BadGoals.TargetUnreachable(bot, snapped))
+            or isInDeepWater(snapped, true) then
+            return nil
         end
         local midSnap = NavMesh:Snap(mid)
         if not midSnap then
-            return nil, "mesh"
+            return nil
         end
         local mdx, mdz = midSnap.x - mid.x, midSnap.z - mid.z
         if (mdx * mdx + mdz * mdz) > HUNT_WATER_DRY_MESH_DIST_SQ
-            or math.abs(midSnap.y - feet.y) >= HUNT_WATER_DRY_MESH_DY then
-            return nil, "mesh"
-        end
-        if isInDeepWater(midSnap, true) then
-            return nil, "water"
+            or math.abs(midSnap.y - feet.y) >= HUNT_WATER_DRY_MESH_DY
+            or isInDeepWater(midSnap, true) then
+            return nil
         end
         goal = snapped
     end
     if NavMesh and NavMesh.IsReachable then
         local ok, onMesh = NavMesh:IsReachable(feet, goal)
         if not ok or onMesh == false then
-            return nil, "unreachable"
+            return nil
         end
     end
-    return goal, nil
+    return goal
 end
 
 local function computeBackoffGoal(bot, targetPos, targetD, me, team, sameBackoff, prevHunt)
@@ -580,12 +588,9 @@ local function computeBackoffGoal(bot, targetPos, targetD, me, team, sameBackoff
     for _, candDist in ipairs(HUNT_BACK_DISTANCES) do
         if candDist > targetD + HUNT_BACK_STEP_MIN then
             local cand = vector.create(targetPos.x + awayDirX * candDist, feet.y, targetPos.z + awayDirZ * candDist)
-            local validGoal, reason = validateBackoffGoal(bot, feet, targetPos, awayX, awayZ, cand, team, hasDryMesh)
+            local validGoal = validateBackoffGoal(bot, feet, targetPos, awayX, awayZ, cand, team, hasDryMesh)
             if validGoal then
                 return validGoal
-            end
-            if reason ~= "water" then
-                return nil
             end
         end
     end
@@ -1087,12 +1092,22 @@ function AntiTank.Busy(bot)
     return s ~= nil and (s.rocket ~= nil or s.lunge ~= nil or s.mine ~= nil)
 end
 
+local function clearPutAway(s)
+    s.putAwaySlot = nil
+    s.putAwayInHand = false
+    s.putAwaySoldier = nil
+end
+
 -- True while a canceled or finished launcher slot is equipped (or briefly unreadable after being held), so infantry
 -- combat does not fire or reload the launcher before the weapon switch back to primary/sidearm completes.
 function AntiTank.PuttingAwayLauncher(bot, soldier)
     local s = bot.antiTank
     local slot = s and s.putAwaySlot
     if slot == nil or (s.rocket ~= nil and s.rocket.slot == slot) then
+        return false
+    end
+    if s.putAwaySoldier ~= nil and s.putAwaySoldier ~= soldier then
+        clearPutAway(s)
         return false
     end
     local cur = currentSlot(soldier)
@@ -1103,7 +1118,7 @@ function AntiTank.PuttingAwayLauncher(bot, soldier)
     if cur == nil then
         return s.putAwayInHand == true
     end
-    s.putAwayInHand = false
+    clearPutAway(s)
     return false
 end
 
@@ -1126,6 +1141,9 @@ local function updateRocketCheck(s, bot, soldier)
     if rc.soldier ~= soldier or not soldierLive(soldier) or Clock.now < (rc.startedAt or 0) then
         Stats.Add("rocketsUnconfirmed")
         s.rocketCheck = nil
+        if rc.soldier ~= soldier then
+            clearPutAway(s)
+        end
         return
     end
     local after = Weapon.SlotRounds(soldier, rc.slot)
@@ -1187,16 +1205,12 @@ function AntiTank.Cancel(bot, soldier)
             local cur = currentSlot(activeSoldier)
             s.putAwaySlot = r.slot
             s.putAwayInHand = cur == nil or cur == r.slot
+            s.putAwaySoldier = activeSoldier
             if r.firedWallAt ~= nil then
-                if Weapon.SlotRounds(activeSoldier, r.slot) >= 0 then
-                    queueRocketCheck(s, bot, activeSoldier, r)
-                else
-                    Stats.Add("rocketsUnconfirmed")
-                end
+                queueRocketCheck(s, bot, activeSoldier, r)
             end
         else
-            s.putAwaySlot = nil
-            s.putAwayInHand = false
+            clearPutAway(s)
             if r.firedWallAt ~= nil then
                 Stats.Add("rocketsUnconfirmed")
             end
@@ -1208,8 +1222,7 @@ function AntiTank.Cancel(bot, soldier)
             updateRocketCheck(s, bot, activeSoldier)
         else
             s.rocketCheck = nil
-            s.putAwaySlot = nil
-            s.putAwayInHand = false
+            clearPutAway(s)
             Stats.Add("rocketsUnconfirmed")
         end
     end
@@ -1264,16 +1277,12 @@ local function updateRocket(bot, soldier, me, deltaTime)
             if sameOwner then
                 s.putAwaySlot = r.slot
                 s.putAwayInHand = currentSlot(soldier) == r.slot
+                s.putAwaySoldier = soldier
                 if r.firedWallAt ~= nil then
-                    if Weapon.SlotRounds(soldier, r.slot) >= 0 then
-                        queueRocketCheck(s, bot, soldier, r)
-                    else
-                        Stats.Add("rocketsUnconfirmed")
-                    end
+                    queueRocketCheck(s, bot, soldier, r)
                 end
             else
-                s.putAwaySlot = nil
-                s.putAwayInHand = false
+                clearPutAway(s)
                 if r.firedWallAt ~= nil then
                     Stats.Add("rocketsUnconfirmed")
                 end
@@ -1285,13 +1294,10 @@ local function updateRocket(bot, soldier, me, deltaTime)
             releaseRocketClaim(r.team or team, r.vehicleId, botId)
             s.putAwaySlot = r.slot
             s.putAwayInHand = currentSlot(soldier) == r.slot
+            s.putAwaySoldier = soldier
             s.rocket = nil
             if r.firedWallAt ~= nil then
-                if Weapon.SlotRounds(soldier, r.slot) >= 0 then
-                    queueRocketCheck(s, bot, soldier, r)
-                else
-                    Stats.Add("rocketsUnconfirmed")
-                end
+                queueRocketCheck(s, bot, soldier, r)
             end
             Stats.Add("rocketCappedPerVehicle")
             return false
@@ -1306,13 +1312,12 @@ local function updateRocket(bot, soldier, me, deltaTime)
         releaseRocketClaim(team, r.vehicleId, botId)
         s.putAwaySlot = r.slot
         s.putAwayInHand = currentSlot(soldier) == r.slot
+        s.putAwaySoldier = soldier
         s.rocket = nil
         if not r.firedWallAt then
             Log.Limited("rocket abort", string.format("%s aborted rocket at %s - target gone or empty", bot.name, r.typeName))
-        elseif Weapon.SlotRounds(soldier, r.slot) >= 0 then
-            queueRocketCheck(s, bot, soldier, r)
         else
-            Stats.Add("rocketsUnconfirmed")
+            queueRocketCheck(s, bot, soldier, r)
         end
         return false
     end
@@ -1340,21 +1345,6 @@ local function updateRocket(bot, soldier, me, deltaTime)
     if inHand and not r.inHandAt then
         r.inHandAt = elapsed
     end
-    if not inHand and not r.firedAt and elapsed < FIRE_UNTIL - 1 then
-        local tap, first = press(slot, elapsed)
-        action.gadget1, action.gadget2 = tap and first, tap and not first
-    end
-    local weapons = soldier.weaponsComponent
-    local launcher = weapons and weapons.weapons and weapons.weapons[slot + 1]
-    local loadedNow = launcher and launcher.primaryAmmo or 0
-    local reloading = launcher and launcher.isReloading == true
-    -- Past the draw: 0.3 s in hand and the launcher's own state past AltDeploy (firing earlier doesn't leave the tube).
-    local drawn = launcher and launcher.weaponState and launcher.weaponState > Weapon.STATE_ALT_DEPLOY
-    local heldRead = inHand and r.inHandAt and elapsed > r.inHandAt + 0.3
-    local loaded = heldRead and drawn and loadedNow > 0 and not reloading
-    -- (The reload press needs no draw state: a single press during the draw was lost, so it repeats every 0.5 s.)
-    action.reload = heldRead and loadedNow <= 0 and not reloading and math.fmod(elapsed, 0.5) < 0.15
-    action.zoom = loaded and elapsed > r.inHandAt + 0.4
     local roundsNow = nil
     if r.firedAt and elapsed > r.firedAt + 0.6 and elapsed < FIRE_UNTIL then
         roundsNow = Weapon.SlotRounds(soldier, slot)
@@ -1371,6 +1361,21 @@ local function updateRocket(bot, soldier, me, deltaTime)
             r.firedAt = r.lastPress
         end
     end
+    if not inHand and not r.firedAt and elapsed < FIRE_UNTIL - 1 then
+        local tap, first = press(slot, elapsed)
+        action.gadget1, action.gadget2 = tap and first, tap and not first
+    end
+    local weapons = soldier.weaponsComponent
+    local launcher = weapons and weapons.weapons and weapons.weapons[slot + 1]
+    local loadedNow = launcher and launcher.primaryAmmo or 0
+    local reloading = launcher and launcher.isReloading == true
+    -- Past the draw: 0.3 s in hand and the launcher's own state past AltDeploy (firing earlier doesn't leave the tube).
+    local drawn = launcher and launcher.weaponState and launcher.weaponState > Weapon.STATE_ALT_DEPLOY
+    local heldRead = inHand and r.inHandAt and elapsed > r.inHandAt + 0.3
+    local loaded = heldRead and drawn and loadedNow > 0 and not reloading
+    -- (The reload press needs no draw state: a single press during the draw was lost, so it repeats every 0.5 s.)
+    action.reload = heldRead and loadedNow <= 0 and not reloading and math.fmod(elapsed, 0.5) < 0.15
+    action.zoom = loaded and elapsed > r.inHandAt + 0.4
     local canPressNow = r.lastPress == nil or (roundsNow ~= nil and roundsNow >= 0)
     if not r.firedAt and canPressNow and elapsed > 1.45 and elapsed < FIRE_UNTIL and facing > 0.995 and loaded then
         if elapsed >= (r.muzzleRetryAt or 0) then
@@ -1388,15 +1393,11 @@ local function updateRocket(bot, soldier, me, deltaTime)
                     releaseRocketClaim(team, r.vehicleId, botId)
                     s.putAwaySlot = slot
                     s.putAwayInHand = currentSlot(soldier) == slot
+                    s.putAwaySoldier = soldier
                     noteMuzzleBlock(s, target, me.feet, me.eyeHeight, ROCKET_MUZZLE_PRE_COOLDOWN)
                     s.rocket = nil
                     if r.firedWallAt ~= nil then
-                        local checkRounds = roundsNow ~= nil and roundsNow or Weapon.SlotRounds(soldier, slot)
-                        if checkRounds >= 0 then
-                            queueRocketCheck(s, bot, soldier, r)
-                        else
-                            Stats.Add("rocketsUnconfirmed")
-                        end
+                        queueRocketCheck(s, bot, soldier, r)
                     end
                     Log.Limited("rocket abort", string.format("%s aborted rocket at %s - muzzle blocked by near cover", bot.name, r.typeName))
                     return true
@@ -1408,7 +1409,7 @@ local function updateRocket(bot, soldier, me, deltaTime)
     r.bestFacing = math.max(r.bestFacing, facing)
     local endAt = r.firedAt and r.firedAt + 1.0 or FIRE_UNTIL
     if elapsed >= endAt then
-        action.selectWeapon = bot.combat.onSidearm and 2 or 1
+        clearRocketInputs(bot, action)
     end
     if elapsed >= endAt + 0.15 or elapsed >= ROCKET_WINDOW then
         local after = roundsNow ~= nil and roundsNow or Weapon.SlotRounds(soldier, slot)
@@ -1429,6 +1430,7 @@ local function updateRocket(bot, soldier, me, deltaTime)
         if currentSlot(soldier) == slot then
             s.putAwaySlot = slot
             s.putAwayInHand = true
+            s.putAwaySoldier = soldier
         end
         s.rocket = nil
     end
@@ -1448,7 +1450,7 @@ local function updateLunge(bot, soldier, me, deltaTime)
     if target and isOutsideCombatArea(target.position, bot.player.teamId) then
         target = nil
         Stats.Add("lungeTargetOutside")
-    elseif target and isInDeepWater(target.position, isAmphibiousVehicle(target)) then
+    elseif target and cachedVehicleDeepWater(target.id, target.entity, target.position, isAmphibiousVehicle(target)) then
         target = nil
         Stats.Add("lungeTargetWater")
     elseif target and BadGoals.TargetUnreachable and BadGoals.TargetUnreachable(bot, target.position) then
@@ -1681,16 +1683,14 @@ local function validateActiveHunt(bot, soldier, s, me, team, botId)
             local checkPos = s.huntIsBackoff and me.feet or (tp or s.hunt)
             local checkEntity = live and live.entity or s.huntEntity
             local moved = s.huntCheckX == nil
-                or checkPos.y ~= s.huntCheckY
-                or checkPos.x ~= s.huntCheckX
-                or checkPos.z ~= s.huntCheckZ
                 or checkEntity ~= s.huntCheckEntity
                 or team ~= s.huntCheckTeam
-            if s.huntIsBackoff and s.huntCheckX ~= nil and checkEntity == s.huntCheckEntity and team == s.huntCheckTeam then
-                local bdx = checkPos.x - s.huntCheckX
-                local bdz = checkPos.z - s.huntCheckZ
-                moved = math.abs(checkPos.y - s.huntCheckY) >= ROCKET_MUZZLE_VERTICAL_MOVE
-                    or (bdx * bdx + bdz * bdz) >= HUNT_WATER_MOVE_SQ
+            if not moved then
+                local dx = checkPos.x - s.huntCheckX
+                local dz = checkPos.z - s.huntCheckZ
+                local dyLimit = s.huntIsBackoff and ROCKET_MUZZLE_VERTICAL_MOVE or HUNT_WATER_MOVE_Y
+                moved = math.abs(checkPos.y - s.huntCheckY) >= dyLimit
+                    or (dx * dx + dz * dz) >= HUNT_WATER_MOVE_SQ
             end
             local now = Clock.now
             local due = s.huntCheckAt == nil or now < s.huntCheckAt
@@ -1710,19 +1710,18 @@ local function validateActiveHunt(bot, soldier, s, me, team, botId)
                     end
                 else
                     local allowFloat = isAmphibiousVehicle(live)
-                    if tp ~= nil and cachedVehicleDeepWater(s.huntVehId, live.entity, tp, allowFloat) then
-                        huntValid = false
+                    if tp ~= nil then
+                        if cachedVehicleDeepWater(s.huntVehId, live.entity, tp, allowFloat) then
+                            huntValid = false
+                        end
                     else
-                        local samePos = tp ~= nil and tp.x == s.hunt.x and tp.y == s.hunt.y and tp.z == s.hunt.z
-                        if not samePos then
-                            local spot = getSpotted(team, s.huntVehId)
-                            local spotMatch = spot ~= nil and spot.pos.x == s.hunt.x and spot.pos.y == s.hunt.y
-                                and spot.pos.z == s.hunt.z
-                            local walkDeep = spotMatch and cachedSpotDeepWater(s.huntVehId, spot, allowFloat)
-                                or isInDeepWater(s.hunt, allowFloat)
-                            if walkDeep then
-                                huntValid = false
-                            end
+                        local spot = getSpotted(team, s.huntVehId)
+                        local spotMatch = spot ~= nil and spot.pos.x == s.hunt.x and spot.pos.y == s.hunt.y
+                            and spot.pos.z == s.hunt.z
+                        local walkDeep = spotMatch and cachedSpotDeepWater(s.huntVehId, spot, allowFloat)
+                            or isInDeepWater(s.hunt, allowFloat)
+                        if walkDeep then
+                            huntValid = false
                         end
                     end
                 end
@@ -1803,8 +1802,7 @@ local function tryStartRocketScan(bot, soldier, s, me, deltaTime, team, botId, v
             if s.hunt or s.huntVehId then
                 clearHunt(s, team, botId)
             end
-            s.putAwaySlot = nil
-            s.putAwayInHand = false
+            clearPutAway(s)
             local m = s.missile
             Log.Limited("missile data", string.format("%s launcher slot %d missile%s: %.0f m/s +%.1f m/s2 to %.0f for %.2f s, gravity %.2f",
                 bot.name, launcherSlot, chosenRead and "" or " (data not read - defaults)", m.launch, m.accel, m.maxSpeed, m.engineTime, m.gravity))
@@ -2114,7 +2112,7 @@ function AntiTank.Update(bot, soldier, combat, me, deltaTime)
     local lungeSlot = slotOf(bot, isLunge)
     if scan and not s.lunge and not s.mine and not reviving and lungeSlot and s.lungeCooldown <= 0 and Weapon.SlotRounds(soldier, lungeSlot) > 0 then
         local target, d = enemyArmour(bot, me, 0, 45)
-        if target and canChaseTarget(bot, target.position, team, isAmphibiousVehicle(target)) then
+        if target and canChaseTarget(bot, target.position, team, isAmphibiousVehicle(target), target) then
             s.lunge = { slot = lungeSlot, vehicleId = target.id, typeName = target.type:match("[^/]+$") or target.type, elapsed = 0.0,
                 countBefore = Weapon.SlotRounds(soldier, lungeSlot) }
             Stats.Add("lungeCharges")

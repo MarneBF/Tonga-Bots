@@ -23,8 +23,10 @@ local ORIGIN_TRUST = {
     PHYS_ANCHOR_SQ = 9.0, -- m^2 (3 m radius matching physical stuck anchor)
     LIFT_RADIUS_SQ = 9.0, -- m^2 (3 m radius matching obstacle lift cooldown)
     LIFT_MAX_DY = 2.5, -- m vertical span matching obstacle lift cooldown
+    LIFT_COOLDOWN = 8.0, -- s expiry matching Navigator RECOVER_OPT.LIFT_COOLDOWN
     SAME_SPOT_SQ = 2.25, -- m^2 (1.5 m radius classifying consecutive failures as same-spot)
     INDEPENDENT_ORIGIN_SQ = 9.0, -- m^2 (3 m separation between independent failure origins)
+    CONNECTED_PEER_MIN_SQ = 16.0, -- m^2 (4 m min peer distance proving origin connects to team navmesh)
     LOCAL_FAIL_TTL = 60.0, -- s retention for local-only failed goal records
     LOCAL_FAIL_CAP = 16, -- max bounded local-only failure records kept
     LOCAL_CALLBACK_COOLDOWN = 10.0, -- s minimum interval between repeated localOnly callbacks at one spot
@@ -129,20 +131,56 @@ local function noteLocalFail(botId, feet, goal, now)
     end
 end
 
-local function untrustedFailedOrigin(bot, nav, feet, goal, now)
+local function isGoalProvenDisconnectedFromTeam(feet, goal, peers)
+    if not feet or not goal or not peers or #peers == 0 or not NavMesh or NavMesh.IsReachable == nil then
+        return false
+    end
+    local gOk, gOnMesh = NavMesh:IsReachable(feet, goal)
+    if not (gOnMesh == true and gOk == false) then
+        return false
+    end
+    local count = #peers
+    local step = count > ISOLATION_STRIDE_TARGET and math.max(1, math.floor(count / ISOLATION_STRIDE_TARGET)) or 1
+    for i = 1, count, step do
+        local entry = peers[i]
+        if entry and not entry.inVehicle then
+            local p = entry.position
+            local px = p and p.x or entry.x
+            local py = p and p.y or entry.y
+            local pz = p and p.z or entry.z
+            if px and py and pz then
+                local dx, dz = feet.x - px, feet.z - pz
+                if dx * dx + dz * dz >= ORIGIN_TRUST.CONNECTED_PEER_MIN_SQ then
+                    local ok, onMesh = NavMesh:IsReachable(feet, p or vector.create(px, py, pz))
+                    if onMesh == true and ok == true then
+                        return true
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+
+local function untrustedFailedOrigin(bot, nav, feet, goal, peers, now)
     local phys = bot and bot.steer and bot.steer.phys
-    if phys and (phys.stage or 0) >= 1 and phys.anchorX ~= nil then
+    if phys and (phys.stage or 0) >= 2 and phys.anchorX ~= nil then
         local dx, dz = feet.x - phys.anchorX, feet.z - phys.anchorZ
         if dx * dx + dz * dz < ORIGIN_TRUST.PHYS_ANCHOR_SQ
             and math.abs(feet.y - (phys.anchorY or feet.y)) <= SAME_FLOOR_DY then
             return "physically trapped"
         end
     end
-    if nav and nav.lastLiftPendingCheck == true and nav.lastLiftPos ~= nil then
-        local dx, dz = feet.x - nav.lastLiftPos.x, feet.z - nav.lastLiftPos.z
-        if dx * dx + dz * dz < ORIGIN_TRUST.LIFT_RADIUS_SQ
-            and math.abs(feet.y - nav.lastLiftPos.y) <= ORIGIN_TRUST.LIFT_MAX_DY then
-            return "post-lift recheck pending"
+    if nav and nav.lastLiftPendingCheck == true then
+        local liftAt = nav.lastLiftAt or -1e9
+        local liftPos = nav.lastLiftPos
+        nav.lastLiftPendingCheck = false
+        if liftPos ~= nil and now >= liftAt and (now - liftAt) < ORIGIN_TRUST.LIFT_COOLDOWN then
+            local dx, dz = feet.x - liftPos.x, feet.z - liftPos.z
+            if dx * dx + dz * dz < ORIGIN_TRUST.LIFT_RADIUS_SQ
+                and math.abs(feet.y - liftPos.y) <= ORIGIN_TRUST.LIFT_MAX_DY then
+                return "post-lift recheck pending"
+            end
         end
     end
     if phys ~= nil and phys.hasMoved ~= true and nav and nav.unreachableFromX ~= nil then
@@ -150,7 +188,8 @@ local function untrustedFailedOrigin(bot, nav, feet, goal, now)
         if dx * dx + dz * dz < ORIGIN_TRUST.SAME_SPOT_SQ
             and math.abs(feet.y - (nav.unreachableFromY or feet.y)) <= SAME_FLOOR_DY then
             local botId = bot and ((bot.player and bot.player.id) or bot.id) or 0
-            if not hasIndependentLocalFail(botId, feet, goal, now) then
+            if not hasIndependentLocalFail(botId, feet, goal, now)
+                and not isGoalProvenDisconnectedFromTeam(feet, goal, peers) then
                 noteLocalFail(botId, feet, goal, now)
                 return "same-spot failure without movement history"
             end
@@ -295,7 +334,7 @@ function BadGoals.OnPathResult(bot, nav, feet, goal, state, waypoints, moving, p
         and math.abs(goal.y - last.y) <= SAME_FLOOR_DY then
         local now = Clock.now
         local untrustedWhy = (state == "failed" and not isMoving)
-            and untrustedFailedOrigin(bot, nav, feet, goal, now) or nil
+            and untrustedFailedOrigin(bot, nav, feet, goal, peers, now) or nil
         nav.unreachable = nil
         nav.unreachableOrig = nil
         nav.unreachableMoving = nil

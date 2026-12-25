@@ -471,15 +471,26 @@ end
 -- Navigator.IsTrapped returns their union to prevent BotSpawner from spawning squadmates onto pinned bots.
 local pathTrappedUntil = {}
 local physTrappedUntil = {}
+local lastTrappedClock = nil
 
 local function botPlayerId(bot)
     return bot and (bot.id or (bot.player and bot.player.isValid and bot.player.id)) or nil
 end
 
+local function checkTrappedClock()
+    local now = Clock.now
+    if lastTrappedClock ~= nil and now < lastTrappedClock then
+        table.clear(pathTrappedUntil)
+        table.clear(physTrappedUntil)
+    end
+    lastTrappedClock = now
+    return now
+end
+
 local function markTrapped(bot, duration)
     local pid = botPlayerId(bot)
     if pid then
-        local untilT = Clock.now + (duration or 15.0)
+        local untilT = checkTrappedClock() + (duration or 15.0)
         if untilT > (pathTrappedUntil[pid] or 0) then
             pathTrappedUntil[pid] = untilT
         end
@@ -489,7 +500,7 @@ end
 local function markPhysicalTrapped(bot, duration)
     local pid = botPlayerId(bot)
     if pid then
-        local untilT = Clock.now + (duration or 15.0)
+        local untilT = checkTrappedClock() + (duration or 15.0)
         if untilT > (physTrappedUntil[pid] or 0) then
             physTrappedUntil[pid] = untilT
         end
@@ -518,19 +529,20 @@ local function clearTrapped(bot)
     end
 end
 
-Steering.OnPhysicalTrapped = function(bot, trapped, duration)
+local function onPhysicalTrapped(bot, trapped, duration)
     if trapped then
         markPhysicalTrapped(bot, duration)
     else
         clearPhysicalTrapped(bot)
     end
 end
+Steering.OnPhysicalTrapped = onPhysicalTrapped
 
 function Navigator.IsTrapped(playerId)
     if not playerId then
         return false
     end
-    local now = Clock.now
+    local now = checkTrappedClock()
     local pt = pathTrappedUntil[playerId]
     if pt ~= nil and now < pt then
         return true
@@ -821,8 +833,9 @@ end
 -- Level:Loaded: the last level's wall marks (TONGA clears its own with the level).
 function Navigator.ResetMarks()
     recentMarks = {}
-    pathTrappedUntil = {}
-    physTrappedUntil = {}
+    table.clear(pathTrappedUntil)
+    table.clear(physTrappedUntil)
+    lastTrappedClock = nil
     clearDoorIgnoreSet()
     levelGen += 1
     LocalNav.Reset()
@@ -890,7 +903,7 @@ local function escapeLineClear(from, to)
     return true
 end
 
-local function armNavigatorBacktrack(bot, st, feet, dest, duration, isCrumb, kind)
+local function armNavigatorBacktrack(bot, st, feet, dest, duration, isCrumb)
     st.backtrackTo = dest
     st.backtrackFrom = feet
     st.backtrackIsCrumb = isCrumb == true
@@ -902,7 +915,6 @@ local function armNavigatorBacktrack(bot, st, feet, dest, duration, isCrumb, kin
     local phys = st.phys
     if phys then
         phys.backtrackExecTicks = 0
-        phys.backtrackKind = kind or (isCrumb and "crumb" or "reachable")
         local dx, dz = dest.x - feet.x, dest.z - feet.z
         local len = math.sqrt(dx * dx + dz * dz)
         if len > 1e-3 then
@@ -954,7 +966,7 @@ local function startEscapeMove(bot, feet, preferOpenFirst)
     if not preferOpenFirst then
         local bestCrumb = pickEscapeCrumb(st, feet)
         if bestCrumb then
-            armNavigatorBacktrack(bot, st, feet, bestCrumb, 3.5, true, "crumb")
+            armNavigatorBacktrack(bot, st, feet, bestCrumb, 3.5, true)
             return true, "crumb"
         end
     end
@@ -994,7 +1006,7 @@ local function startEscapeMove(bot, feet, preferOpenFirst)
         local chosenReach = reachBest or reachFallback
         if chosenReach then
             markTrapped(bot, 15.0)
-            armNavigatorBacktrack(bot, st, feet, chosenReach, 4.5, false, "reachable")
+            armNavigatorBacktrack(bot, st, feet, chosenReach, 4.5, false)
             Stats.Add("navEscapeReachableBacktracks")
             return true, "reachable"
         end
@@ -1041,7 +1053,7 @@ local function startEscapeMove(bot, feet, preferOpenFirst)
     local chosenProbe = bestSpot or fallbackSpot
     if chosenProbe then
         markTrapped(bot, 15.0)
-        armNavigatorBacktrack(bot, st, feet, chosenProbe, 3.5, false, "radial")
+        armNavigatorBacktrack(bot, st, feet, chosenProbe, 3.5, false)
         Stats.Add("navEscapeProbeBacktracks")
         return true, "probe"
     end
@@ -1049,7 +1061,7 @@ local function startEscapeMove(bot, feet, preferOpenFirst)
         -- Open probes found no exit (e.g. narrow alley): fall back to any older unfailed breadcrumb.
         local olderCrumb = pickEscapeCrumb(st, feet)
         if olderCrumb then
-            armNavigatorBacktrack(bot, st, feet, olderCrumb, 3.5, true, "crumb")
+            armNavigatorBacktrack(bot, st, feet, olderCrumb, 3.5, true)
             return true, "crumb"
         end
     end
@@ -1514,6 +1526,7 @@ local function takeFinished(bot, nav, feet, goal, state, waypoints, finishedOwne
             else
                 nav.lastEmptyLiftPos = feet
                 nav.lastEmptyLiftAt = now
+                nav.lastLiftPendingCheck = false
             end
         end
         if not fastRetryAfterLift and onMesh and not Water.IsDeep(onMesh) and (nav.meshRecoverCooldown or 0) <= 0
@@ -1539,7 +1552,7 @@ local function takeFinished(bot, nav, feet, goal, state, waypoints, finishedOwne
             end
             if meshDest and bot.steer.backtrackTimer <= 0 then
                 -- Off-mesh on a canal embankment or rubble pocket: step squarely inside the nearest visible dry navmesh.
-                armNavigatorBacktrack(bot, bot.steer, feet, meshDest, 2.5, false, "onMesh")
+                armNavigatorBacktrack(bot, bot.steer, feet, meshDest, 2.5, false)
                 nav.meshRecoverCooldown = 5.0
             elseif bot.steer.backtrackTimer <= 0 and nav.failed >= 2 then
                 local repeatAfterCrumb = nav.crumbEscapeDone == true
@@ -2168,15 +2181,20 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
         resetTaskNav(nav, bot, taskOwner)
     end
     local feet = transform.trans
+    local nowNav = Clock.now
     if nav.lastLiftPos ~= nil
-        and (flatDistance(feet, nav.lastLiftPos) >= RECOVER_OPT.LIFT_RADIUS
+        and (nowNav < (nav.lastLiftAt or -1e9)
+            or (nowNav - (nav.lastLiftAt or -1e9)) >= RECOVER_OPT.LIFT_COOLDOWN
+            or flatDistance(feet, nav.lastLiftPos) >= RECOVER_OPT.LIFT_RADIUS
             or math.abs(feet.y - nav.lastLiftPos.y) > RECOVER_OPT.LIFT_MAX_DY) then
         nav.lastLiftPos = nil
         nav.lastLiftAt = -1e9
         nav.lastLiftPendingCheck = false
     end
     if nav.lastEmptyLiftPos ~= nil
-        and (flatDistance(feet, nav.lastEmptyLiftPos) >= RECOVER_OPT.LIFT_RADIUS
+        and (nowNav < (nav.lastEmptyLiftAt or -1e9)
+            or (nowNav - (nav.lastEmptyLiftAt or -1e9)) >= RECOVER_OPT.LIFT_EMPTY_COOLDOWN
+            or flatDistance(feet, nav.lastEmptyLiftPos) >= RECOVER_OPT.LIFT_RADIUS
             or math.abs(feet.y - nav.lastEmptyLiftPos.y) > RECOVER_OPT.LIFT_MAX_DY) then
         nav.lastEmptyLiftPos = nil
         nav.lastEmptyLiftAt = -1e9
@@ -2502,12 +2520,12 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
     local deadEndHoldGoal = #nav.path == 0 and nav.deadEndGoal ~= nil and nav.retryTimer > 0
     local floorLockThrottled = nav.floorLockRetryAt ~= nil and Clock.now < nav.floorLockRetryAt
     -- Gate repeated same-spot same-goal forced nav.stuck replans while physically wedged in backoff,
-    -- while always collecting in-flight requests above and allowing goal changes, floor changes, bounds, and revives.
+    -- while always collecting in-flight requests above and allowing goal changes, floor changes, bounds,
+    -- urgent revives, and normal 3 s emptyRetry when #nav.path == 0.
     local phys = bot.steer and bot.steer.phys
     local isUrgentRevive = bot.revive ~= nil and taskOwner == bot.revive
     local physBackoffActive = phys ~= nil and (phys.stage or 0) >= 2 and Clock.now < (phys.nextRetryAt or 0.0)
-    local physReplanThrottled = false
-    if physBackoffActive and not goalMoved and not isUrgentRevive and not nav.areaBypass
+    if physBackoffActive and nav.stuck and not goalMoved and not isUrgentRevive and not nav.areaBypass
         and phys.anchorX ~= nil and phys.replanGoalX ~= nil then
         local adx, adz = feet.x - phys.anchorX, feet.z - phys.anchorZ
         local gdx, gdz = goal.x - phys.replanGoalX, goal.z - phys.replanGoalZ
@@ -2515,12 +2533,10 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
             and math.abs(feet.y - (phys.anchorY or feet.y)) <= FLOOR_MISMATCH_DY
             and (gdx * gdx + gdz * gdz) < RECOVER_OPT.REPLAN_GOAL_SQ
             and math.abs(goal.y - (phys.replanGoalY or goal.y)) <= FLOOR_MISMATCH_DY then
-            physReplanThrottled = true
             nav.stuck = false
         end
     end
     local throttled = floorLockThrottled
-        or physReplanThrottled
         or (#nav.path > 0 and not nav.stuck and nav.requestCooldown > 0)
         or (#nav.path == 0 and nav.failed >= 2 and nav.requestCooldown > 0.5)
     if nav.request == 0 and not dryBackoffHold and not throttled and ((goalMoved and not deadEndHoldGoal) or nav.stuck or emptyRetry) then

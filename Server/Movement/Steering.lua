@@ -233,6 +233,7 @@ local function newUnwedgeState()
     return {
         active = false,
         kind = nil,
+        activeBit = 0,
         dirX = 0.0,
         dirZ = 0.0,
         startX = 0.0,
@@ -254,9 +255,11 @@ local function newPhysState()
         anchorX = nil,
         anchorY = nil,
         anchorZ = nil,
+        windowAnchorX = nil,
+        windowAnchorZ = nil,
+        windowExcursionSq = 0.0,
         floorY = nil,
         floorChangeSec = 0.0,
-        maxExcursionSq = 0.0,
         windowMoveSec = 0.0,
         stalledWindows = 0,
         stage = 0,
@@ -279,7 +282,6 @@ local function newPhysState()
         replanGoalZ = nil,
         failedDirs = {},
         backtrackExecTicks = 0,
-        backtrackKind = nil,
         backtrackDirX = 0.0,
         backtrackDirZ = 0.0,
         unwedge = newUnwedgeState(),
@@ -290,6 +292,7 @@ local function resetUnwedge(u, triggerExitEdge)
     local wasActive = u.active == true
     u.active = false
     u.kind = nil
+    u.activeBit = 0
     u.dirX = 0.0
     u.dirZ = 0.0
     u.startX = 0.0
@@ -313,9 +316,11 @@ local function resetPhysState(phys, keepEventSeq, movedEvidence)
     phys.anchorX = nil
     phys.anchorY = nil
     phys.anchorZ = nil
+    phys.windowAnchorX = nil
+    phys.windowAnchorZ = nil
+    phys.windowExcursionSq = 0.0
     phys.floorY = nil
     phys.floorChangeSec = 0.0
-    phys.maxExcursionSq = 0.0
     phys.windowMoveSec = 0.0
     phys.stalledWindows = 0
     phys.stage = 0
@@ -344,7 +349,6 @@ local function resetPhysState(phys, keepEventSeq, movedEvidence)
         phys.failedDirs = {}
     end
     phys.backtrackExecTicks = 0
-    phys.backtrackKind = nil
     phys.backtrackDirX = 0.0
     phys.backtrackDirZ = 0.0
     if phys.unwedge then
@@ -383,8 +387,7 @@ local function justLiftedHere(nav, feet)
     end
     local now = Clock.now
     local liftAt = nav.lastLiftAt or -1e9
-    local recent = now >= liftAt and (now - liftAt) < PHYS_STUCK.LIFT_GUARD_TTL
-    if not recent and nav.lastLiftPendingCheck ~= true then
+    if now < liftAt or (now - liftAt) >= PHYS_STUCK.LIFT_GUARD_TTL then
         return false
     end
     local dx = feet.x - nav.lastLiftPos.x
@@ -504,6 +507,20 @@ function Steering.IsPhysicallyStuck(bot, feet)
     return true, phys.stage
 end
 
+local function abortUnwedgeNonFailure(phys)
+    local u = phys and phys.unwedge
+    if not u or not u.active then
+        return
+    end
+    u.active = false
+    u.activeBit = 0
+    u.wantPoseEdge = true
+    if ((phys.stage or 0) >= 2 or ((phys.stage or 0) >= 1 and u.hadOrdinaryRecovery))
+        and Clock.now >= (phys.nextRetryAt or 0.0) then
+        u.pendingProbe = true
+    end
+end
+
 function Steering.CancelUnwedge(bot)
     local phys = bot and bot.steer and bot.steer.phys
     if not phys then
@@ -511,10 +528,7 @@ function Steering.CancelUnwedge(bot)
     end
     phys.pendingMove = false
     phys.pendingDt = 0.0
-    if phys.unwedge and phys.unwedge.active then
-        phys.unwedge.active = false
-        phys.unwedge.wantPoseEdge = true
-    end
+    abortUnwedgeNonFailure(phys)
 end
 
 function Steering.OnTaskReset(bot)
@@ -523,11 +537,7 @@ function Steering.OnTaskReset(bot)
         return
     end
     phys.backtrackExecTicks = 0
-    phys.backtrackKind = nil
-    if phys.unwedge and phys.unwedge.active then
-        phys.unwedge.active = false
-        phys.unwedge.wantPoseEdge = true
-    end
+    abortUnwedgeNonFailure(phys)
 end
 
 function Steering.ResetPhysicalProgress(bot, feet, soldier)
@@ -541,6 +551,7 @@ function Steering.ResetPhysicalProgress(bot, feet, soldier)
     phys.lastSoldier = soldier
     if feet then
         phys.anchorX, phys.anchorY, phys.anchorZ = feet.x, feet.y, feet.z
+        phys.windowAnchorX, phys.windowAnchorZ = feet.x, feet.z
         phys.floorY = feet.y
     end
     if Steering.OnPhysicalTrapped then
@@ -575,10 +586,16 @@ function Steering.SettlePhysicalProgress(bot, soldier, feet)
     end
     if phys.anchorX == nil then
         phys.anchorX, phys.anchorY, phys.anchorZ = feet.x, feet.y, feet.z
+        phys.windowAnchorX, phys.windowAnchorZ = feet.x, feet.z
+        phys.windowExcursionSq = 0.0
         phys.floorY = feet.y
         phys.pendingMove = false
         phys.pendingDt = 0.0
         return
+    end
+    if phys.windowAnchorX == nil then
+        phys.windowAnchorX, phys.windowAnchorZ = feet.x, feet.z
+        phys.windowExcursionSq = 0.0
     end
     local dt = math.min(phys.pendingDt or 0.0, PHYS_STUCK.DT_CAP)
     local jumping = (state.jumpCooldown or 0.0) > 0.45 or (state.vaultHoldTimer or 0.0) > 0.0
@@ -588,6 +605,7 @@ function Steering.SettlePhysicalProgress(bot, soldier, feet)
         if phys.floorChangeSec >= PHYS_STUCK.FLOOR_CONFIRM_SEC then
             resetPhysState(phys, true, true)
             phys.anchorX, phys.anchorY, phys.anchorZ = feet.x, feet.y, feet.z
+            phys.windowAnchorX, phys.windowAnchorZ = feet.x, feet.z
             phys.floorY = feet.y
             clearNavLiftCache(bot)
             if Steering.OnPhysicalTrapped then
@@ -600,8 +618,10 @@ function Steering.SettlePhysicalProgress(bot, soldier, feet)
     end
     local adx, adz = feet.x - phys.anchorX, feet.z - phys.anchorZ
     local adSq = adx * adx + adz * adz
-    if adSq > (phys.maxExcursionSq or 0.0) then
-        phys.maxExcursionSq = adSq
+    local wdx, wdz = feet.x - phys.windowAnchorX, feet.z - phys.windowAnchorZ
+    local wdSq = wdx * wdx + wdz * wdz
+    if wdSq > (phys.windowExcursionSq or 0.0) then
+        phys.windowExcursionSq = wdSq
     end
     if adSq >= PHYS_STUCK.MOVED_EVIDENCE_SQ and (phys.stage or 0) == 0 then
         phys.hasMoved = true
@@ -612,8 +632,9 @@ function Steering.SettlePhysicalProgress(bot, soldier, feet)
         end
         if (phys.stage or 0) == 0 then
             phys.anchorX, phys.anchorY, phys.anchorZ = feet.x, feet.y, feet.z
+            phys.windowAnchorX, phys.windowAnchorZ = feet.x, feet.z
+            phys.windowExcursionSq = 0.0
             phys.floorY = feet.y
-            phys.maxExcursionSq = 0.0
             phys.windowMoveSec = 0.0
             phys.stalledWindows = 0
             phys.escapeMoveSec = 0.0
@@ -625,6 +646,7 @@ function Steering.SettlePhysicalProgress(bot, soldier, feet)
         elseif (phys.escapeMoveSec or 0.0) >= PHYS_STUCK.LEAVE_MOVE_SEC or adSq >= PHYS_STUCK.LEAVE_FAR_SQ then
             resetPhysState(phys, true, true)
             phys.anchorX, phys.anchorY, phys.anchorZ = feet.x, feet.y, feet.z
+            phys.windowAnchorX, phys.windowAnchorZ = feet.x, feet.z
             phys.floorY = feet.y
             clearNavLiftCache(bot)
             if Steering.OnPhysicalTrapped then
@@ -640,6 +662,7 @@ function Steering.SettlePhysicalProgress(bot, soldier, feet)
         local udx, udz = feet.x - u.startX, feet.z - u.startZ
         if (udx * udx + udz * udz) >= PHYS_STUCK.UNWEDGE_DONE_DIST_SQ then
             u.active = false
+            u.activeBit = 0
             u.wantPoseEdge = true
             u.triedMask = 0
             u.pendingProbe = false
@@ -650,14 +673,15 @@ function Steering.SettlePhysicalProgress(bot, soldier, feet)
     if phys.pendingMove and dt > 0 then
         phys.windowMoveSec = (phys.windowMoveSec or 0.0) + dt
         if phys.windowMoveSec >= PHYS_STUCK.WINDOW_SEC then
-            if (phys.maxExcursionSq or 0.0) < PHYS_STUCK.MAX_EXCURSION_SQ then
+            local windowExcursionSq = phys.windowExcursionSq or 0.0
+            phys.windowMoveSec = 0.0
+            phys.windowAnchorX, phys.windowAnchorZ = feet.x, feet.z
+            phys.windowExcursionSq = 0.0
+            if windowExcursionSq < PHYS_STUCK.MAX_EXCURSION_SQ then
                 phys.stalledWindows = (phys.stalledWindows or 0) + 1
-                phys.windowMoveSec = 0.0
-                phys.maxExcursionSq = adSq
                 if (phys.stage or 0) == 0 and phys.stalledWindows >= PHYS_STUCK.SUSPECT_WINDOWS then
                     phys.stage = 1
                     phys.eventId = (phys.eventId or 0) + 1
-                    phys.hasMoved = false
                     if u then
                         u.triedMask = 0
                         u.hadOrdinaryRecovery = (state.stuckStreak or 0) >= 1 or (state.backtrackTimer or 0) > 0
@@ -681,16 +705,15 @@ function Steering.SettlePhysicalProgress(bot, soldier, feet)
                         Steering.OnPhysicalTrapped(bot, true, PHYS_STUCK.TRAPPED_TTL)
                     end
                 end
+            elseif (phys.stage or 0) == 0 then
+                phys.stalledWindows = 0
+                phys.anchorX, phys.anchorY, phys.anchorZ = feet.x, feet.y, feet.z
+                phys.floorY = feet.y
+                phys.hasMoved = true
             else
-                phys.windowMoveSec = 0.0
-                if (phys.stage or 0) == 0 then
-                    phys.stalledWindows = 0
-                    phys.anchorX, phys.anchorY, phys.anchorZ = feet.x, feet.y, feet.z
-                    phys.floorY = feet.y
-                    phys.maxExcursionSq = 0.0
-                    phys.hasMoved = true
-                else
-                    phys.maxExcursionSq = adSq
+                -- Still inside the 3 m stuck zone: keep physical trapped renewed until true escape.
+                if Steering.OnPhysicalTrapped then
+                    Steering.OnPhysicalTrapped(bot, true, PHYS_STUCK.TRAPPED_TTL)
                 end
             end
         end
@@ -724,7 +747,7 @@ local function resolveHorizontalBasis(transform)
     return fx, fz, rx, rz
 end
 
-function Steering.RecordExecutedMove(bot, soldier, transform, deltaTime, validFootMove, fromBotUpdate)
+function Steering.RecordExecutedMove(bot, soldier, transform, deltaTime, validFootMove, fromBotUpdate, unwedgeAllowed)
     local state = bot and bot.steer
     if not state then
         return
@@ -745,9 +768,13 @@ function Steering.RecordExecutedMove(bot, soldier, transform, deltaTime, validFo
         wz = fz * fwd - rz * str
         wlen = math.sqrt(wx * wx + wz * wz)
     end
+    local canKeepUnwedge = unwedgeAllowed
+    if canKeepUnwedge == nil then
+        canKeepUnwedge = validFootMove
+    end
     local u = phys.unwedge
     if u and u.active then
-        local aborted = (not validFootMove) or (move and move.prone == true) or mag <= 0.1 or wlen <= 1e-3
+        local aborted = (not canKeepUnwedge) or (move and move.prone == true) or mag <= 0.1 or wlen <= 1e-3
         if not aborted then
             local dot = (wx * u.dirX + wz * u.dirZ) / wlen
             if dot <= 0.25 then
@@ -755,8 +782,7 @@ function Steering.RecordExecutedMove(bot, soldier, transform, deltaTime, validFo
             end
         end
         if aborted then
-            u.active = false
-            u.wantPoseEdge = true
+            abortUnwedgeNonFailure(phys)
         else
             u.executedTicks = (u.executedTicks or 0) + 1
             u.elapsed = (u.elapsed or 0.0) + dt
@@ -840,6 +866,9 @@ local function newState()
         crumbProbeAnchorZ = nil,
         crumbProbeLen = 0,
         crumbProbeAt = -1e9,
+        crumbProbeMinDist = nil,
+        crumbProbeMaxDist = nil,
+        crumbProbeFallbackMin = nil,
         swimBacktrackUntil = nil,
         crumbs = {},
         turnSlowTime = 0.0,
@@ -1276,7 +1305,7 @@ local function setWorldDetour(state, dx, dz, yaw, duration, minCommit, fromStuck
 end
 
 -- A swimmer without an exit can follow its own trail. Bound the lifetime even if another task takes control.
-local function followTrail(state, feet, point, duration, isCrumb, kind)
+local function followTrail(state, feet, point, duration, isCrumb)
     state.backtrackTo = point
     state.backtrackFrom = feet
     state.backtrackIsCrumb = isCrumb == true
@@ -1289,7 +1318,6 @@ local function followTrail(state, feet, point, duration, isCrumb, kind)
     clearDetour(state)
     local phys = ensurePhys(state)
     phys.backtrackExecTicks = 0
-    phys.backtrackKind = kind or (isCrumb and "crumb" or "reachable")
     local dx, dz = point.x - feet.x, point.z - feet.z
     local len = math.sqrt(dx * dx + dz * dz)
     if len > 1e-3 then
@@ -1402,7 +1430,6 @@ function Steering.FinishBacktrack(bot, state, feet, stalled)
     state.backtrackStartZ = nil
     state.swimBacktrackUntil = nil
     phys.backtrackExecTicks = 0
-    phys.backtrackKind = nil
     phys.backtrackDirX = 0.0
     phys.backtrackDirZ = 0.0
     if not stalled then
@@ -1455,6 +1482,9 @@ function Steering.PickEscapeCrumb(state, feet, minDist, maxDist, maxDy, checkCle
     local startCi = #crumbs
     if checkClear and state.crumbProbeCursor ~= nil and state.crumbProbeAnchorX ~= nil
         and state.crumbProbeLen == #crumbs
+        and state.crumbProbeMinDist == minDist
+        and state.crumbProbeMaxDist == maxDist
+        and state.crumbProbeFallbackMin == fallbackMinDist
         and now >= (state.crumbProbeAt or -1e9)
         and (now - (state.crumbProbeAt or -1e9)) < PHYS_STUCK.CRUMB_CURSOR_TTL
         and math.abs(feet.y - (state.crumbProbeAnchorY or feet.y)) <= FLOOR_MISMATCH_DY then
@@ -1524,12 +1554,21 @@ function Steering.PickEscapeCrumb(state, feet, minDist, maxDist, maxDy, checkCle
             state.crumbProbeAnchorZ = feet.z
             state.crumbProbeLen = #crumbs
             state.crumbProbeAt = now
+            state.crumbProbeMinDist = minDist
+            state.crumbProbeMaxDist = maxDist
+            state.crumbProbeFallbackMin = fallbackMinDist
         else
             state.crumbProbeCursor = nil
+            state.crumbProbeMinDist = nil
+            state.crumbProbeMaxDist = nil
+            state.crumbProbeFallbackMin = nil
         end
         return nil
     end
     state.crumbProbeCursor = nil
+    state.crumbProbeMinDist = nil
+    state.crumbProbeMaxDist = nil
+    state.crumbProbeFallbackMin = nil
     local picked = crumbs[pickIdx]
     for i = #crumbs, pickIdx + 1, -1 do
         table.remove(crumbs, i)
@@ -1747,14 +1786,14 @@ local function checkStuck(bot, state, feet, dx, dz, distance, trustPath, goalDx,
                 local inWaterNow = state.water.swimming or Water.InWater(feet.x, feet.y, feet.z)
                 local bestCrumb = Steering.PickEscapeCrumb(state, feet, 3.5, 10.0, 2.2, true, 2.2, 1.8, inWaterNow)
                 if bestCrumb then
-                    followTrail(state, feet, bestCrumb, TRAIL_BACKTRACK_TIME, true, "crumb")
+                    followTrail(state, feet, bestCrumb, TRAIL_BACKTRACK_TIME, true)
                     if waterHeld then
                         state.backtrackWater = true
                     end
                 elseif not triedReachEscape then
                     local reachEscape = findReachableEscape(bot, feet)
                     if reachEscape then
-                        followTrail(state, feet, reachEscape, TRAIL_BACKTRACK_TIME, false, "reachable")
+                        followTrail(state, feet, reachEscape, TRAIL_BACKTRACK_TIME, false)
                         Stats.Add("recoveryReachableEscape")
                     end
                 end
@@ -2045,13 +2084,13 @@ local function stepUnwedgeProbe(bot, state, phys, transform, feet)
         u.pendingProbe = false
         return false
     end
-    u.triedMask = mask + candBit
     local hardFailed = isEscapeDirFailedVec(phys, feet, candX, candZ)
     local ok = not hardFailed and LocalNav.ProbeCrouchUnwedge ~= nil
         and LocalNav.ProbeCrouchUnwedge(bot, feet, candX, candZ, PHYS_STUCK.UNWEDGE_STEP_LEN)
     if ok then
         u.active = true
         u.kind = candKind
+        u.activeBit = candBit
         u.dirX = candX
         u.dirZ = candZ
         u.startX = feet.x
@@ -2067,6 +2106,7 @@ local function stepUnwedgeProbe(bot, state, phys, transform, feet)
         Stats.Add("crouchUnwedgeStarts")
         return true
     end
+    u.triedMask = mask + candBit
     if u.triedMask >= 7 then
         phys.backoffIdx = math.min((phys.backoffIdx or 0) + 1, #PHYS_STUCK.BACKOFF_STEPS)
         phys.nextRetryAt = Clock.now + PHYS_STUCK.BACKOFF_STEPS[phys.backoffIdx]
@@ -2090,19 +2130,23 @@ local function runUnwedgeStep(bot, state, transform, feet, deltaTime, keepView, 
     end
     if u.active then
         if not canUnwedge then
-            u.active = false
-            u.wantPoseEdge = true
+            abortUnwedgeNonFailure(phys)
         else
             local udx, udz = feet.x - u.startX, feet.z - u.startZ
             local uDist = math.sqrt(udx * udx + udz * udz)
             if uDist >= PHYS_STUCK.UNWEDGE_STEP_LEN
                 or (u.poseElapsed or 0.0) >= PHYS_STUCK.UNWEDGE_DURATION
                 or (u.elapsed or 0.0) >= PHYS_STUCK.UNWEDGE_MAX_TIMEOUT then
+                local doneBit = u.activeBit or 0
                 u.active = false
+                u.activeBit = 0
                 u.wantPoseEdge = true
                 local minExec = phys.botUpdateActive and 2 or 1
                 if uDist < PHYS_STUCK.UNWEDGE_FAIL_DIST and (u.executedTicks or 0) >= minExec then
                     markEscapeDirFailedVec(phys, u.startX, u.startY, u.startZ, u.dirX, u.dirZ)
+                    if doneBit > 0 and math.floor((u.triedMask or 0) / doneBit) % 2 == 0 then
+                        u.triedMask = (u.triedMask or 0) + doneBit
+                    end
                     Stats.Add("crouchUnwedgeFailed")
                     if (u.triedMask or 0) >= 7 then
                         phys.backoffIdx = math.min((phys.backoffIdx or 0) + 1, #PHYS_STUCK.BACKOFF_STEPS)
@@ -2259,7 +2303,6 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath,
         state.swimBacktrackUntil = nil
         if state.phys then
             state.phys.backtrackExecTicks = 0
-            state.phys.backtrackKind = nil
         end
     end
 
@@ -2522,6 +2565,14 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath,
                 end
             end
         else
+            local canCloseUnwedge = not boundsReturn and not windowMode and not backtracking and not state.onStairs
+                and not state.water.swimming and not state.water.crossing and not nearDoor and not keepView and not bot.move.prone
+            if canCloseUnwedge and state.phys and (state.phys.stage or 0) >= 2 and state.phys.unwedge
+                and (state.phys.unwedge.active or state.phys.unwedge.pendingProbe) then
+                if runUnwedgeStep(bot, state, transform, feet, deltaTime, keepView, true) then
+                    return
+                end
+            end
             state.floorLockStall = 0
             LocalNav.TickVaultState(state, feet, deltaTime)
             state.jumpCooldown -= deltaTime
@@ -3182,6 +3233,9 @@ function Steering.Reset(bot)
     state.crumbProbeAnchorZ = nil
     state.crumbProbeLen = 0
     state.crumbProbeAt = -1e9
+    state.crumbProbeMinDist = nil
+    state.crumbProbeMaxDist = nil
+    state.crumbProbeFallbackMin = nil
     state.doorActionAt = -1e9
     if state.phys then
         resetPhysState(state.phys, false, false)

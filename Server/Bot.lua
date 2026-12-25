@@ -553,22 +553,27 @@ function Bot:Update(deltaTime, soldier, alive)
     start = Perf.Start()
     Combat.AfterMovement(self, soldier, deltaTime)
     Melee.ApplyInputLock(self, false)
+    local steer = self.steer
+    local doorJustActed = steer ~= nil and steer.doorActionAt ~= nil and Clock.now >= steer.doorActionAt
+        and (Clock.now - steer.doorActionAt) < 0.35
+    local sepYielded = self.separationYield ~= nil and Clock.now >= self.separationYield
+        and (Clock.now - self.separationYield) < 0.35
+    local unwedgeAllowed = not outside and mode ~= "owned" and mode ~= "hold"
+        and not Melee.IsLocked(self) and not self.action.interact
+        and not (self.revive and self.revive.started) and not Build.Busy(self)
+        and not (steer and steer.water and (steer.water.swimming or steer.water.crossing))
+        and not (self.nav and self.nav.doorExit ~= nil) and not doorJustActed
+        and not (self.fall and ((self.fall.time or 0.0) > 0.3 or self.fall.airborneExit == true))
+        and self.move.prone ~= true
+    if not unwedgeAllowed and Steering.CancelUnwedge then
+        Steering.CancelUnwedge(self)
+    end
     self:ApplyPose(soldier, deltaTime)
     self:ApplyInput()
     if Steering.RecordExecutedMove then
-        local steer = self.steer
-        local doorJustActed = steer ~= nil and steer.doorActionAt ~= nil and Clock.now >= steer.doorActionAt
-            and (Clock.now - steer.doorActionAt) < 0.35
-        local sepYielded = self.separationYield ~= nil and Clock.now >= self.separationYield
-            and (Clock.now - self.separationYield) < 0.35
-        local validFootMove = not outside and mode ~= "owned" and mode ~= "hold"
-            and not Melee.IsLocked(self) and not self.action.interact
-            and not (self.revive and self.revive.started) and not Build.Busy(self)
-            and not (steer and steer.water and (steer.water.swimming or steer.water.crossing))
-            and not (self.nav and self.nav.doorExit ~= nil) and not doorJustActed
-            and not (self.fall and ((self.fall.time or 0.0) > 0.3 or self.fall.airborneExit == true))
-            and not sepYielded and (steer == nil or (steer.trafficStuckStreak or 0) == 0)
-        Steering.RecordExecutedMove(self, soldier, transform, deltaTime, validFootMove, true)
+        local validFootMove = unwedgeAllowed and not sepYielded
+            and (steer == nil or (steer.trafficStuckStreak or 0) == 0)
+        Steering.RecordExecutedMove(self, soldier, transform, deltaTime, validFootMove, true, unwedgeAllowed)
     end
     Perf.Stop("inputPose", start)
 end
