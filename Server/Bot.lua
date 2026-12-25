@@ -399,6 +399,12 @@ function Bot:Update(deltaTime, soldier, alive)
     if Steering.SettlePhysicalProgress then
         Steering.SettlePhysicalProgress(self, soldier, feet)
     end
+    local phys = self.steer and self.steer.phys
+    if phys then
+        local preMeleeLocked = Melee ~= nil and Melee.IsLocked ~= nil and Melee.IsLocked(self) == true
+        local preBuildBusy = Build ~= nil and Build.Busy ~= nil and Build.Busy(self) == true
+        phys.unwedgeBlocked = preMeleeLocked or preBuildBusy or (self.revive ~= nil and self.revive.started == true)
+    end
     start = Perf.Start()
     local goal = self:OrderGoal(transform, deltaTime)
     Perf.Stop("orderGoal", start)
@@ -411,7 +417,14 @@ function Bot:Update(deltaTime, soldier, alive)
             if self.bounds and self.bounds.outside then
                 return false
             end
+            local prevBlocked = phys and phys.unwedgeBlocked
+            if phys then
+                phys.unwedgeBlocked = true
+            end
             local busy = Supplies.Update(self, soldier, transform, alive, self.combat.targetVisible == true, deltaTime)
+            if not busy and phys then
+                phys.unwedgeBlocked = prevBlocked
+            end
             if busy and self.revive and not self.revive.started then
                 self.revive.stallSupplying = (self.revive.stallSupplying or 0) + deltaTime -- (Revive's stall reason)
             end
@@ -435,9 +448,16 @@ function Bot:Update(deltaTime, soldier, alive)
                 return false
             end
             r.stallUnderFire = (r.stallUnderFire or 0) + deltaTime
+            local prevBlocked = phys and phys.unwedgeBlocked
+            if phys then
+                phys.unwedgeBlocked = true
+            end
             if Revive.Update(self, soldier, transform, deltaTime) then
                 Stats.Add("reviveUnderFireTicks")
                 return true
+            end
+            if phys then
+                phys.unwedgeBlocked = prevBlocked
             end
             return false
         end,
@@ -449,15 +469,35 @@ function Bot:Update(deltaTime, soldier, alive)
                 end
                 return false
             end
-            if self.revive and Revive.Update(self, soldier, transform, deltaTime) then
-                Stats.Add("reviveFirstTicks")
-                return true
+            if self.revive then
+                local prevBlocked = phys and phys.unwedgeBlocked
+                if phys then
+                    phys.unwedgeBlocked = true
+                end
+                if Revive.Update(self, soldier, transform, deltaTime) then
+                    Stats.Add("reviveFirstTicks")
+                    return true
+                end
+                if phys then
+                    phys.unwedgeBlocked = prevBlocked
+                end
             end
             return false
         end,
         -- Rush: the hold at the button / the defuse run with an enemy in view; the armed own objective with none.
         commit = function()
-            return objectiveOrder and Objectives.Commit(self, transform, deltaTime, alive)
+            if not objectiveOrder then
+                return false
+            end
+            local prevBlocked = phys and phys.unwedgeBlocked
+            if phys then
+                phys.unwedgeBlocked = true
+            end
+            local ok = Objectives.Commit(self, transform, deltaTime, alive)
+            if not ok and phys then
+                phys.unwedgeBlocked = prevBlocked
+            end
+            return ok
         end,
     }
     -- A bot in a movement test (WindowTest) doesn't fight: it only walks its order.
@@ -474,6 +514,9 @@ function Bot:Update(deltaTime, soldier, alive)
     local branch
     local outside = Bounds.IsOutsideOnFoot(self)
     if outside and mode ~= "owned" then
+        if phys then
+            phys.unwedgeBlocked = true
+        end
         if (mode == "order" or mode == nil) and objectiveOrder and not self.passive and GameMode.HasSectors()
             and not GameMode.IsRushLike() and Sectors.UpdateRetreat(self, transform, deltaTime) then
             branch = "retreat"
@@ -580,6 +623,9 @@ function Bot:Update(deltaTime, soldier, alive)
         local validFootMove = unwedgeAllowed and not sepYielded
             and (steer == nil or (steer.trafficStuckStreak or 0) == 0)
         Steering.RecordExecutedMove(self, soldier, transform, deltaTime, validFootMove, true, unwedgeAllowed)
+    end
+    if phys then
+        phys.unwedgeBlocked = false
     end
     Perf.Stop("inputPose", start)
 end

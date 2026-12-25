@@ -287,6 +287,7 @@ local function newPhysState()
         backtrackExecTicks = 0,
         backtrackDirX = 0.0,
         backtrackDirZ = 0.0,
+        unwedgeBlocked = false,
         unwedge = newUnwedgeState(),
     }
 end
@@ -354,6 +355,7 @@ local function resetPhysState(phys, keepEventSeq, movedEvidence)
     phys.backtrackExecTicks = 0
     phys.backtrackDirX = 0.0
     phys.backtrackDirZ = 0.0
+    phys.unwedgeBlocked = false
     if phys.unwedge then
         resetUnwedge(phys.unwedge, keepEventSeq == true)
     else
@@ -2265,6 +2267,9 @@ end
 -- Shared context gate matching Bot:Update so Steering.Steer never starts or keeps a short crouch-unwedge during
 -- an active door exit, immediately after a door swing, while falling/airborne, or during interaction.
 local function unwedgeAllowedByContext(bot, state)
+    if state.phys and state.phys.unwedgeBlocked then
+        return false
+    end
     if bot.nav and bot.nav.doorExit ~= nil then
         return false
     end
