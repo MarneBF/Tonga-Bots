@@ -17,6 +17,8 @@ local Weapon = require('Weapon')
 local Grenades = require('Grenades')
 local ArmourHits = require('ArmourHits')
 local Governor = require('../Governor')
+local BadGoals = require('../Movement/BadGoals')
+local Water = require('../Movement/Water')
 
 local AntiTank = {}
 
@@ -24,12 +26,36 @@ local ROCKET_WINDOW = 8.7  -- at most (the shot ends 1 s after the trigger, or u
 local FIRE_UNTIL = 7.5
 local GADGET_SLOTS = { 2, 5 }
 local EYE_HEIGHT = 1.6 -- (fixed standing eye for anti-tank aim and sight)
+local ROCKET_MUZZLE_DROP = 0.35 -- m below eyeHeight (shoulder/chest tube height for standing or crouched pose)
+local ROCKET_MUZZLE_MIN_HEIGHT = 0.6 -- m minimum muzzle height above feet
+local ROCKET_MUZZLE_CLEAR = 4.5 -- m ahead of the muzzle that must clear near cover before firing
+local ROCKET_MUZZLE_RETRY = 0.35 -- s between re-checks when cover blocks the drawn muzzle
+local ROCKET_MUZZLE_MAX_BLOCKS = 2 -- blocked muzzle checks during draw before aborting to primary
+local ROCKET_MUZZLE_ABORT_COOLDOWN = 10.0 -- s before retrying a rocket after an aborted muzzle block
+local ROCKET_MUZZLE_HUNT_HOLD = 4.0 -- s after a muzzle block during which rocket hunt repositions instead of stalling
+local ROCKET_MUZZLE_PRE_RETRY = 0.75 -- s before re-checking the same pre-draw muzzle-blocked target from the same spot
+local ROCKET_MUZZLE_PRE_COOLDOWN = 2.0 -- s cooldown after repeated pre-draw muzzle blocks on the same target/spot
+local ROCKET_MUZZLE_PRE_MAX_TRIES = 2 -- consecutive pre-draw blocks on the same target/spot before escalating cooldown
+local ROCKET_MUZZLE_MOVE_DIST = 1.5 -- m of bot movement that invalidates a cached pre-draw muzzle block
+local ROCKET_MUZZLE_TARGET_MOVE = 3.0 -- m of target movement that invalidates a cached pre-draw muzzle block
+local ROCKET_MUZZLE_MAX_ALT = 2 -- max in-sight rocket candidates checked per scan when the nearest is muzzle-blocked
+local DEFAULT_MISSILE = { launch = 30.0, accel = 62.5, maxSpeed = 150.0, engineTime = 4.0, gravity = 2.45 }
 local HUNT_RANGE = 120.0 -- m max range to hunt spotted enemy armour with a loaded launcher
 local UNSPOTTED_HUNT_RANGE = 75.0 -- m close awareness range to hunt nearby unspotted enemy armour (still squad-capped)
 local HUNT_STOP = 35.0   -- ...until this near (or nearer, while the tank isn't in sight in rocket range)
 local ROCKET_MIN = 8.0   -- the nearest a rocket is fired from
 local HUNT_BACK = 15.0   -- a hunter nearer than this backs off to HUNT_BACK_TO
+local HUNT_BACK_KEEP = 19.0 -- m hysteresis exit distance before ending a radial backoff
+local HUNT_BACK_COOLDOWN = 8.0 -- s to allow flanking inside [ROCKET_MIN, HUNT_BACK) after a wall-blocked backoff finishes
 local HUNT_BACK_TO = 20.0
+local HUNT_WATER_DEEP = 1.4 -- m water depth matching Water.IsDeep (EnterSwimStateDepth)
+local HUNT_WATER_SUBMERGED = 0.8 -- m below water surface before Water.InWater fallback check
+local HUNT_WATER_FLOAT_HEIGHT = 2.2 -- m above water surface where a floating hull can still sit over deep water
+local HUNT_WATER_DRY_MESH_DIST = 2.0 -- m max flat NavMesh snap offset to treat an above-surface spot as dry land
+local HUNT_WATER_DRY_MESH_DIST_SQ = HUNT_WATER_DRY_MESH_DIST * HUNT_WATER_DRY_MESH_DIST
+local HUNT_WATER_DRY_MESH_DY = 2.5 -- m max vertical NavMesh snap offset matching Water.OnLand
+local HUNT_WATER_MAX_DEPTH = 8.0 -- m vertical cap matching Water.IsDeep
+local HUNT_WATER_MAX_FEET = 6.0 -- m vertical cap matching Water.InWater
 local ROCKET_RANGE = 60.0 -- m max rocket firing range
 local ROCKET_COOLDOWN = 6.0 -- s per-bot cooldown after starting a rocket shot
 local HUNT_COOLDOWN_READY = 3.0 -- s max remaining rocket cooldown allowed to keep hunting / holding a hunt squad slot
@@ -38,6 +64,8 @@ local HUNT_SPOT_CLEAR_AGE = 1.5 -- s minimum spot age before an arrival with no 
 local HUNT_STALL_S = 10.0 -- s a hunter may pursue without closing HUNT_PROGRESS_M (or moving after a fleeing spot) before releasing the squad slot
 local HUNT_PROGRESS_M = 4.0 -- m closer to spot.pos (or bot displacement while spot moves) required to renew hunt stall progress
 local HUNT_STALL_COOLDOWN = 15.0 -- s before a stalled bot retries hunting the same vehicle
+local HUNT_WATER_RECHECK_S = 0.25 -- s between non-scan deep-water re-checks while a hunted vehicle stays stationary
+local HUNT_WATER_MOVE_SQ = 0.25 -- m^2 vehicle displacement that triggers an immediate non-scan water re-check
 local SPOT_RANGE = 120.0 -- m max line-of-sight range to spot enemy armour for team hunt assignment
 local SPOT_MEMORY_S = 12.0 -- s an enemy vehicle stays spotted after the last direct sighting
 local SPOT_RECHECK_S = 2.0 -- s before another teammate re-checks sight on an already-spotted vehicle
@@ -48,17 +76,25 @@ local ROCKET_CLAIM_TTL = 1.0 -- s safety TTL on an active rocket claim if a shoo
 local ROCKET_ABORT_CHECK_S = 1.15 -- s after fire press to confirm ammo drop if target became invalid mid-shot
 
 local targetTypeCache = {} -- controllableType -> bool (never keyed on "" or "?")
+local amphibiousTypeCache = {} -- controllableType -> bool (memoized, never keyed on "" or "?")
 local spotted = { {}, {} } -- spotted[team][vehicleId] = { at, pos, entity }
 local squadClaims = { {}, {} } -- squadClaims[team][vehicleId][squadKey][botId] = { at, soldier, player }
 local rocketClaims = { {}, {} } -- rocketClaims[team][vehicleId][botId] = { at, soldier }
 local lastSpotPruneAt = { -1e9, -1e9 }
+local scanSeq = 0 -- monotonic per-scan stamp for scratch visibility tables (zero per-tick allocation)
+local scanVisible = {} -- vehicleId -> scanSeq when inSight succeeded in pickRocketTarget
+local scanSkippedMuzzle = {} -- vehicleId -> scanSeq when skipped by cached pre-draw muzzle block
 
 function AntiTank.Reset()
     targetTypeCache = {}
+    amphibiousTypeCache = {}
     spotted = { {}, {} }
     squadClaims = { {}, {} }
     rocketClaims = { {}, {} }
     lastSpotPruneAt = { -1e9, -1e9 }
+    scanSeq = 0
+    scanVisible = {}
+    scanSkippedMuzzle = {}
 end
 
 function AntiTank.NewState()
@@ -72,7 +108,8 @@ function AntiTank.NewState()
         mineCooldown = 10 + math.random(0, 19), -- (not the whole team at once after a spawn)
         beaconCooldown = 10 + math.random(0, 19), beaconCheck = nil, -- (a placed beacon looked for 7 s later)
         missile = nil,     -- the launcher's missile data (false: unreadable)
-        hunt = nil, hunting = false, -- where it closes in on enemy armour with its launcher (rocket hunt)
+        muzzleBlocks = {}, -- vehicleId -> { tries, retryAt, botPos, targetPos } for pre-draw muzzle backoff
+        hunt = nil, huntIsBackoff = false, hunting = false, -- where it closes in on enemy armour with its launcher (rocket hunt)
     }
 end
 
@@ -88,6 +125,9 @@ local function slotOf(bot, test)
 end
 
 local function isLauncher(name)
+    if name:find("AntiPersonal", 1, true) or name:find("AntiPersonnel", 1, true) then
+        return false
+    end
     return name:find("Panzerfaust", 1, true) or name:find("Piat", 1, true) or name:find("PIAT", 1, true) or name:find("Bazooka", 1, true)
         or name:find("Launcher_AntiTank", 1, true) or name:find("Type_10", 1, true) or name:find("Fliegerfaust", 1, true)
 end
@@ -162,6 +202,188 @@ local function missilePitch(m, distance, height)
 end
 
 AntiTank.ReadMissile, AntiTank.MissilePitch = readMissile, missilePitch
+
+-- Clears near cover (low walls, sandbags, overhead lintels) at muzzle height along the actual launch pitch.
+local function muzzleClear(feet, eyeHeight, aimX, aimZ, pitch, dist)
+    local dx, dz = aimX - feet.x, aimZ - feet.z
+    local flatDist = math.sqrt(dx * dx + dz * dz)
+    if flatDist < 0.5 then
+        return false
+    end
+    local clear = math.min(ROCKET_MUZZLE_CLEAR, math.max(dist - 3.5, 1.0))
+    local cp, sp = math.cos(pitch), math.sin(pitch)
+    local muzzleY = math.max(ROCKET_MUZZLE_MIN_HEIGHT, (eyeHeight or EYE_HEIGHT) - ROCKET_MUZZLE_DROP)
+    local muzzle = feet + vector.create(0, muzzleY, 0)
+    local probe = muzzle + vector.create((dx / flatDist) * cp * clear, sp * clear, (dz / flatDist) * cp * clear)
+    return not Perception.IsSightBlocked(muzzle, probe)
+end
+
+local function isAmphibiousVehicle(v)
+    if not v then
+        return false
+    end
+    if v.amphibious == true then
+        return true
+    end
+    local t = v.type
+    if type(t) ~= "string" or t == "" or t == "?" then
+        return false
+    end
+    local cached = amphibiousTypeCache[t]
+    if cached ~= nil then
+        return cached
+    end
+    local lower = t:lower()
+    local isAmphib = lower:find("/veh_tank_lvt", 1, true) ~= nil or lower:find("ka-mi", 1, true) ~= nil
+    amphibiousTypeCache[t] = isAmphib
+    return isAmphib
+end
+
+local function isOutsideCombatArea(pos, team)
+    return Game ~= nil and Game.IsOutsideCombatArea ~= nil and team ~= nil and Game:IsOutsideCombatArea(pos, team) == true
+end
+
+local function isInDeepWater(pos, allowFloat)
+    if not (NavMesh and NavMesh.GetWaterSurface) then
+        return false
+    end
+    local surface = NavMesh:GetWaterSurface(pos)
+    if surface == nil then
+        return false
+    end
+    local under = surface - pos.y
+    if under >= HUNT_WATER_DEEP and under < HUNT_WATER_MAX_DEPTH then
+        return true
+    end
+    local floatOk = allowFloat and under >= -HUNT_WATER_FLOAT_HEIGHT or under > 0.0
+    if RaycastManager and RaycastManager.Raycast and floatOk and under < HUNT_WATER_MAX_FEET then
+        -- Dry coastal land and low bridges sit above the water plane on walkable NavMesh: skip depth raycasts.
+        if under <= 0.0 and NavMesh.Snap then
+            local snap = NavMesh:Snap(pos)
+            if snap then
+                local dx = snap.x - pos.x
+                local dz = snap.z - pos.z
+                if (dx * dx + dz * dz) <= HUNT_WATER_DRY_MESH_DIST_SQ
+                    and math.abs(snap.y - pos.y) < HUNT_WATER_DRY_MESH_DY
+                    and snap.y > surface then
+                    return false
+                end
+            end
+        end
+        if Water and Water.Depth then
+            local depth = Water.Depth(pos.x, pos.y, pos.z)
+            if depth >= HUNT_WATER_DEEP then
+                return true
+            end
+        elseif under > HUNT_WATER_SUBMERGED and Water and Water.InWater
+            and Water.InWater(pos.x, pos.y, pos.z) then
+            return true
+        end
+    end
+    return false
+end
+
+local function canChaseTarget(bot, pos, team, allowFloat)
+    return not isOutsideCombatArea(pos, team)
+        and not isInDeepWater(pos, allowFloat)
+        and not (bot ~= nil and BadGoals.TargetUnreachable and BadGoals.TargetUnreachable(bot, pos))
+end
+
+local function isPreDrawMuzzleBlocked(s, v, feet)
+    local blocks = s and s.muzzleBlocks
+    local entry = blocks and blocks[v.id]
+    if not entry or entry.retryAt == nil or Clock.now >= entry.retryAt then
+        return false
+    end
+    local bp = entry.botPos
+    local tp = entry.targetPos
+    if not bp or not tp then
+        return false
+    end
+    local bdx, bdz = feet.x - bp.x, feet.z - bp.z
+    if bdx * bdx + bdz * bdz >= ROCKET_MUZZLE_MOVE_DIST * ROCKET_MUZZLE_MOVE_DIST then
+        return false
+    end
+    local tdx, tdz = v.position.x - tp.x, v.position.z - tp.z
+    return (tdx * tdx + tdz * tdz) < ROCKET_MUZZLE_TARGET_MOVE * ROCKET_MUZZLE_TARGET_MOVE
+end
+
+local function notePreDrawMuzzleBlock(s, v, feet)
+    local blocks = s.muzzleBlocks
+    if not blocks then
+        blocks = {}
+        s.muzzleBlocks = blocks
+    end
+    local entry = blocks[v.id]
+    local sameSpot = entry ~= nil and entry.botPos ~= nil
+        and ((feet.x - entry.botPos.x) ^ 2 + (feet.z - entry.botPos.z) ^ 2) < ROCKET_MUZZLE_MOVE_DIST * ROCKET_MUZZLE_MOVE_DIST
+    local tries = sameSpot and ((entry.tries or 0) + 1) or 1
+    local wait = tries >= ROCKET_MUZZLE_PRE_MAX_TRIES and ROCKET_MUZZLE_PRE_COOLDOWN or ROCKET_MUZZLE_PRE_RETRY
+    if entry then
+        entry.tries = tries
+        entry.botPos = feet
+        entry.targetPos = v.position
+        entry.retryAt = Clock.now + wait
+    else
+        blocks[v.id] = { tries = tries, botPos = feet, targetPos = v.position, retryAt = Clock.now + wait }
+    end
+    s.muzzleBlockUntil = Clock.now + ROCKET_MUZZLE_HUNT_HOLD
+end
+
+local function clearPreDrawMuzzleBlocks(s)
+    local blocks = s and s.muzzleBlocks
+    if blocks then
+        for k in pairs(blocks) do
+            blocks[k] = nil
+        end
+    end
+end
+
+local function isMuzzleRepositioning(s, v, feet)
+    return (s.muzzleBlockUntil ~= nil and Clock.now < s.muzzleBlockUntil)
+        or isPreDrawMuzzleBlocked(s, v, feet)
+end
+
+local function cachedMissileData(s, soldier, launcherSlot)
+    if s.missileSlot == launcherSlot and s.missile ~= nil then
+        return s.missile, s.missileRead == true
+    end
+    local read = readMissile(soldier, launcherSlot)
+    s.missileSlot = launcherSlot
+    s.missileRead = read ~= nil
+    s.missile = read or DEFAULT_MISSILE
+    return s.missile, s.missileRead
+end
+
+local function computeHuntGoal(bot, s, v, huntPos, huntD, me, team, prevVehId, prevBackoff, prevHunt, commit)
+    local sameBackoff = prevBackoff and prevVehId == v.id
+    local backCooldownActive = s.huntNoBackoffId == v.id and Clock.now < (s.huntNoBackoffUntil or 0)
+    local backLimit = sameBackoff and HUNT_BACK_KEEP or (backCooldownActive and ROCKET_MIN or HUNT_BACK)
+    if huntD < backLimit then
+        local awayX, awayZ = me.feet.x - huntPos.x, me.feet.z - huntPos.z
+        local goal
+        if sameBackoff and prevHunt ~= nil and canChaseTarget(bot, prevHunt, team, true)
+            and ((prevHunt.x - me.feet.x) ^ 2 + (prevHunt.z - me.feet.z) ^ 2) > 1.0
+            and ((prevHunt.x - huntPos.x) ^ 2 + (prevHunt.z - huntPos.z) ^ 2) >= HUNT_BACK * HUNT_BACK
+            and ((prevHunt.x - me.feet.x) * awayX + (prevHunt.z - me.feet.z) * awayZ) >= 0.0 then
+            goal = prevHunt
+        else
+            local away = math.max(huntD, 0.5)
+            goal = huntPos + vector.create(awayX / away * HUNT_BACK_TO, 0, awayZ / away * HUNT_BACK_TO)
+        end
+        if not canChaseTarget(bot, goal, team, true) then
+            return nil, true
+        end
+        return goal, true
+    end
+    if commit and sameBackoff and huntD <= HUNT_STOP then
+        -- Reached HUNT_BACK_KEEP and still blocked by cover: let the hunter flank around the wall
+        -- through [ROCKET_MIN, HUNT_BACK) for HUNT_BACK_COOLDOWN instead of oscillating 15 <-> 19 m.
+        s.huntNoBackoffId = v.id
+        s.huntNoBackoffUntil = Clock.now + HUNT_BACK_COOLDOWN
+    end
+    return huntPos, false
+end
 
 -- A vehicle in sight: the ray stops 3.5 m short of the hull centre (a ray to the centre hits its own armour).
 local function inSight(eye, hull)
@@ -292,7 +514,8 @@ local function getSpotted(team, vehicleId)
 end
 
 local function soldierLive(soldier)
-    return soldier ~= nil and soldier.isValid and soldier.isAlive ~= false
+    return soldier ~= nil and soldier.isValid ~= false and soldier.isAlive ~= false
+        and not soldier.isInteractiveManDown
 end
 
 local function memberLive(rec, team, squadKey, now)
@@ -447,6 +670,9 @@ local function clearHunt(s, team, botId)
     s.huntStallTime = nil
     s.huntSpotPos = nil
     s.huntMovePos = nil
+    s.huntCheckAt = nil
+    s.huntCheckPos = nil
+    s.huntIsBackoff = false
     s.hunting = false
 end
 
@@ -539,32 +765,72 @@ local function releaseRocketClaim(team, vehicleId, botId)
 end
 
 -- Evaluates all crewed enemy targets in sight within (ROCKET_MIN, ROCKET_RANGE): records team sightings and picks
--- the nearest eligible target passing the per-vehicle concurrent rocket cap (direct firing is not squad-restricted).
--- Returns (eligibleTarget, eligibleDist, anyVisible, blockedByVehicle, firstVisibleId, visibleCount).
-local function pickRocketTarget(me, team, botId, vehicles)
-    local best, bestD = nil, ROCKET_RANGE
+-- up to two nearest eligible targets passing the per-vehicle concurrent rocket cap (direct firing is not
+-- squad-restricted). Targets with an active pre-draw muzzle block at the current spot are skipped before sight rays.
+local function pickRocketTarget(me, team, botId, vehicles, blockState)
+    scanSeq += 1
+    local seq = scanSeq
+    local best1, best1D = nil, ROCKET_RANGE
+    local best2, best2D = nil, ROCKET_RANGE
     local visId1, visCount = nil, 0
-    local blockedByVehicle = false
+    local blockedByVehicle, skippedBlocked = false, false
     local eye = me.feet + vector.create(0, EYE_HEIGHT, 0)
     for _, v in ipairs(vehicles) do
         if enemyTarget(v, team) then
             local p = v.position
             local d = math.sqrt((p.x - me.feet.x) ^ 2 + (p.z - me.feet.z) ^ 2)
-            if d > ROCKET_MIN and d < ROCKET_RANGE and inSight(eye, p + vector.create(0, 1.5, 0)) then
-                noteSpotted(team, v.id, p, v.entity)
-                visCount += 1
-                if visCount == 1 then
-                    visId1 = v.id
-                end
-                if not canClaimRocket(team, v.id, botId) then
-                    blockedByVehicle = true
-                elseif d < bestD then
-                    best, bestD = v, d
+            if d > ROCKET_MIN and d < ROCKET_RANGE then
+                if blockState and isPreDrawMuzzleBlocked(blockState, v, me.feet) then
+                    skippedBlocked = true
+                    scanSkippedMuzzle[v.id] = seq
+                elseif inSight(eye, p + vector.create(0, 1.5, 0)) then
+                    noteSpotted(team, v.id, p, v.entity)
+                    scanVisible[v.id] = seq
+                    visCount += 1
+                    if visCount == 1 then
+                        visId1 = v.id
+                    end
+                    if not canClaimRocket(team, v.id, botId) then
+                        blockedByVehicle = true
+                    elseif d < best1D then
+                        best2, best2D = best1, best1D
+                        best1, best1D = v, d
+                    elseif d < best2D then
+                        best2, best2D = v, d
+                    end
                 end
             end
         end
     end
-    return best, bestD, visCount > 0, blockedByVehicle, visId1, visCount
+    return best1, best1D, best2, best2D, visCount > 0, blockedByVehicle, visId1, visCount, skippedBlocked
+end
+
+-- Tests up to ROCKET_MUZZLE_MAX_ALT pre-selected in-sight rocket targets for muzzle clearance before claiming a
+-- per-vehicle rocket slot or drawing the launcher.
+local function selectClearRocketTarget(s, soldier, me, launcherSlot, cand1, cand1D, cand2, cand2D, skippedBlocked)
+    local chosenTarget, chosenDist, chosenRead = nil, nil, false
+    local preMuzzleBlocked = skippedBlocked == true
+    for attempt = 1, ROCKET_MUZZLE_MAX_ALT do
+        local cand = attempt == 1 and cand1 or cand2
+        local dist = attempt == 1 and cand1D or cand2D
+        if not cand then
+            break
+        end
+        local m, wasRead = cachedMissileData(s, soldier, launcherSlot)
+        local startDist = math.max(dist, 0.5)
+        local startPitch = missilePitch(m, startDist, (cand.position.y + 1.2) - (me.feet.y + EYE_HEIGHT))
+        if muzzleClear(me.feet, me.eyeHeight, cand.position.x, cand.position.z, startPitch, startDist) then
+            chosenTarget, chosenDist, chosenRead = cand, dist, wasRead
+            break
+        end
+        notePreDrawMuzzleBlock(s, cand, me.feet)
+        Stats.Add("rocketMuzzleBlocked")
+        preMuzzleBlocked = true
+    end
+    if not chosenTarget and preMuzzleBlocked then
+        s.muzzleBlockUntil = Clock.now + ROCKET_MUZZLE_HUNT_HOLD
+    end
+    return chosenTarget, chosenDist, chosenRead, preMuzzleBlocked
 end
 
 -- The nearest crewed enemy armour or transport in sight between `near` and `far` metres, or nil.
@@ -683,6 +949,53 @@ local function queueRocketCheck(s, bot, soldier, r)
     updateRocketCheck(s, bot, soldier)
 end
 
+-- Releases active rocket/hunt claims and clears pending anti-tank actions when swimming or life reset interrupts combat.
+function AntiTank.Cancel(bot, soldier)
+    local s = bot and bot.antiTank
+    if not s then
+        return
+    end
+    local player = bot.player
+    local team = player and player.teamId
+    local botId = player and player.id
+    local activeSoldier = soldier or (player and player.soldier)
+    if s.rocket then
+        local r = s.rocket
+        if botId ~= nil then
+            releaseRocketClaim(r.team or team, r.vehicleId, botId)
+        end
+        local cur = activeSoldier and currentSlot(activeSoldier) or nil
+        s.putAwaySlot = r.slot
+        s.putAwayInHand = cur == nil or cur == r.slot
+        s.rocket = nil
+        if activeSoldier and r.firedWallAt then
+            queueRocketCheck(s, bot, activeSoldier, r)
+        end
+    end
+    s.lunge = nil
+    s.mine = nil
+    s.mineGoal = nil
+    s.mineWalk = 0.0
+    if s.hunt or s.huntVehId then
+        if team ~= nil and botId ~= nil then
+            clearHunt(s, team, botId)
+        else
+            s.hunt = nil
+            s.huntVehId = nil
+            s.huntEntity = nil
+            s.huntSquadKey = nil
+            s.huntBestDist = nil
+            s.huntStallTime = nil
+            s.huntSpotPos = nil
+            s.huntMovePos = nil
+            s.huntCheckAt = nil
+            s.huntCheckPos = nil
+            s.huntIsBackoff = false
+            s.hunting = false
+        end
+    end
+end
+
 -- The rocket in flight to the target: aim (led), draw, reload, sights, fire, check.
 -- Returns true while the rocket holds bot control, false when aborted so the caller releases control on the same tick.
 local function updateRocket(bot, soldier, me, deltaTime)
@@ -691,7 +1004,8 @@ local function updateRocket(bot, soldier, me, deltaTime)
     local team = bot.player.teamId
     local botId = bot.player.id
     local target = Vehicles.Find(r.vehicleId)
-    local validTarget = target ~= nil and enemyTarget(target, team)
+    local validTarget = target ~= nil and (target.entity == nil or target.entity.isValid ~= false)
+        and enemyTarget(target, team)
         and (r.entity == nil or target.entity == r.entity)
     local sameOwner = r.team == team and r.soldier == soldier and soldierLive(soldier)
     local owns = sameOwner and ownsRocketClaim(team, r.vehicleId, botId, soldier)
@@ -752,7 +1066,8 @@ local function updateRocket(bot, soldier, me, deltaTime)
         flight = t
         aimX, aimZ = r.point.x + r.velocityX * flight, r.point.z + r.velocityZ * flight
     end
-    local pitch = missilePitch(s.missile, math.max(math.sqrt((aimX - me.feet.x) ^ 2 + (aimZ - me.feet.z) ^ 2), 0.5), height)
+    local aimDist = math.max(math.sqrt((aimX - me.feet.x) ^ 2 + (aimZ - me.feet.z) ^ 2), 0.5)
+    local pitch = missilePitch(s.missile, aimDist, height)
     local facing = face(bot, me, aimX - me.feet.x, aimZ - me.feet.z, Aiming.PITCH_SIGN * pitch, 1.5, deltaTime)
     bot.move.forward, bot.move.strafe, bot.move.sprint = 0, 0, false
 
@@ -780,9 +1095,31 @@ local function updateRocket(bot, soldier, me, deltaTime)
         r.firedAt = nil -- pressed, the count didn't drop: again (keep r.firedWallAt for abort settlement)
     end
     if not r.firedAt and elapsed > 1.45 and elapsed < FIRE_UNTIL and facing > 0.995 and loaded then
-        r.firedAt = elapsed
-        r.firedWallAt = Clock.now
-        ArmourHits.NoteShot(bot, "rocket") -- (at the press: at close range it hits within the second)
+        if elapsed >= (r.muzzleRetryAt or 0) then
+            if muzzleClear(me.feet, me.eyeHeight, aimX, aimZ, pitch, aimDist) then
+                r.firedAt = elapsed
+                r.firedWallAt = Clock.now
+                ArmourHits.NoteShot(bot, "rocket") -- (at the press: at close range it hits within the second)
+            else
+                r.muzzleBlocks = (r.muzzleBlocks or 0) + 1
+                r.muzzleRetryAt = elapsed + ROCKET_MUZZLE_RETRY
+                Stats.Add("rocketMuzzleBlocked")
+                if r.muzzleBlocks >= ROCKET_MUZZLE_MAX_BLOCKS then
+                    clearRocketInputs(bot, action)
+                    releaseRocketClaim(team, r.vehicleId, botId)
+                    s.putAwaySlot = slot
+                    s.putAwayInHand = currentSlot(soldier) == slot
+                    s.cooldown = math.max(s.cooldown, ROCKET_MUZZLE_ABORT_COOLDOWN)
+                    s.muzzleBlockUntil = Clock.now + ROCKET_MUZZLE_HUNT_HOLD
+                    s.rocket = nil
+                    if r.firedWallAt then
+                        queueRocketCheck(s, bot, soldier, r)
+                    end
+                    Log.Limited("rocket abort", string.format("%s aborted rocket at %s - muzzle blocked by near cover", bot.name, r.typeName))
+                    return true
+                end
+            end
+        end
     end
     action.fire = r.firedAt ~= nil and elapsed < r.firedAt + 0.15
     r.bestFacing = math.max(r.bestFacing, facing)
@@ -820,10 +1157,15 @@ local function updateLunge(bot, soldier, me, deltaTime)
     if target and not enemyTarget(target, bot.player.teamId) then
         target = nil
     end
-    -- (Not after it out of the combat area: the game kills the bot as a deserter.)
-    if target and Game:IsOutsideCombatArea(target.position, bot.player.teamId) then
+    -- (Not after it out of the combat area or into deep water: the game kills deserters and infantry cannot lunge-swim.)
+    if target and isOutsideCombatArea(target.position, bot.player.teamId) then
         target = nil
         Stats.Add("lungeTargetOutside")
+    elseif target and isInDeepWater(target.position, isAmphibiousVehicle(target)) then
+        target = nil
+        Stats.Add("lungeTargetWater")
+    elseif target and BadGoals.TargetUnreachable and BadGoals.TargetUnreachable(bot, target.position) then
+        target = nil
     end
     local countNow = Weapon.SlotRounds(soldier, l.slot)
     local struck = countNow >= 0 and l.countBefore >= 0 and countNow < l.countBefore
@@ -860,6 +1202,10 @@ local function updateLunge(bot, soldier, me, deltaTime)
         Log.Limited("lunge result", string.format("%s lunge mine at %s: %s - count %d -> %d, %s", bot.name, l.typeName,
             struck and "struck" or not target and "target gone" or "never struck", l.countBefore, countNow,
             l.fireDistance and string.format("struck at %.1f m", l.fireDistance) or string.format("last %.1f m", d)))
+        action.fire = false
+        action.zoom = false
+        action.gadget1 = false
+        action.gadget2 = false
         action.selectWeapon = bot.combat.onSidearm and 2 or 1
         s.lunge = nil
         return "hold"
@@ -978,6 +1324,382 @@ local function updateMine(bot, soldier, me, deltaTime)
     return true
 end
 
+local function tryBeaconPlacement(bot, soldier, s, me, deltaTime, combat, reviving)
+    -- A spawn beacon: nobody in sight, 20-120 m from the nearest live objective, none of its own out - drop it at its feet.
+    s.beaconCooldown -= deltaTime
+    if s.beaconCheck and Clock.now >= s.beaconCheck.at then
+        local beacon = Vehicles.BeaconOf(bot.player)
+        Stats.Add(beacon and "beaconsSeen" or "beaconsNotSeen")
+        Log.Limited("beacon seen", beacon
+            and string.format("%s's spawn beacon is on the level at [%.1f, %.1f], %s deploys left", bot.name, beacon.position.x,
+                beacon.position.z, tostring(beacon.entity.isValid and beacon.entity.mobileSpawnsLeft))
+            or string.format("%s's spawn beacon (placed at [%.1f, %.1f]) is not among the level's %d beacons", bot.name,
+                s.beaconCheck.where.x, s.beaconCheck.where.z, #Vehicles.Beacons()))
+        s.beaconCheck = nil
+    end
+    local beaconSlot = slotOf(bot, isBeacon)
+    if not s.mine and not reviving and beaconSlot and s.beaconCooldown <= 0 and not combat.targetVisible
+        and Weapon.SlotRounds(soldier, beaconSlot) > 0 then
+        s.beaconCooldown = 5
+        -- The nearest live objective: an MCOM in plant modes, else a capturable flag (not an HQ base).
+        local nearest = 1e9
+        local function consider(p)
+            nearest = math.min(nearest, math.sqrt((p.x - me.feet.x) ^ 2 + (p.z - me.feet.z) ^ 2))
+        end
+        if GameMode.HasPlantObjectives() then
+            for _, m in ipairs(Mcoms.List()) do
+                if m.enabled and not m.destroyed then
+                    consider(m.position)
+                end
+            end
+        else
+            for _, p in ipairs(Points.List()) do
+                if Points.IsCapturable(p) and not Points.IsBase(p) then
+                    consider(p.position)
+                end
+            end
+        end
+        -- (Our policy, not a game rule: no beacon within 13 m of any team's beacon - placements fail near one - or near
+        -- an own spawn.)
+        local crowded = Vehicles.BeaconNear(nil, me.feet, 13) or BotSpawner.NearOwnSpawn(bot.player.teamId, me.feet, 25)
+        if nearest >= 20 and nearest <= 120 and not crowded and not Vehicles.BeaconOf(bot.player) then
+            s.mine = { slot = beaconSlot, beacon = true, mcomDistance = nearest, elapsed = 0.0,
+                countBefore = Weapon.SlotRounds(soldier, beaconSlot) }
+            Stats.Add("beaconPlacements")
+        end
+    end
+end
+
+local function validateActiveHunt(bot, soldier, s, me, team, botId)
+    local curSquadKey = squadKeyOf(bot)
+    local huntValid = s.huntVehId ~= nil and s.huntSquadKey == curSquadKey
+        and ownsSquadMember(team, s.huntVehId, curSquadKey, botId, soldier)
+    local live = huntValid and Vehicles.Find(s.huntVehId) or nil
+    if huntValid then
+        local allowFloat = isAmphibiousVehicle(live)
+        local tp = live and live.position or nil
+        if isOutsideCombatArea(s.hunt, team)
+            or (BadGoals.TargetUnreachable and BadGoals.TargetUnreachable(bot, s.hunt)) then
+            huntValid = false
+        elseif live ~= nil then
+            if not enemyTarget(live, team) or (s.huntEntity ~= nil and live.entity ~= s.huntEntity) then
+                huntValid = false
+            elseif isOutsideCombatArea(tp, team)
+                or (BadGoals.TargetUnreachable and BadGoals.TargetUnreachable(bot, tp)) then
+                huntValid = false
+            end
+        end
+        if huntValid then
+            local checkPos = tp or s.hunt
+            local prevPos = s.huntCheckPos
+            local moved = prevPos == nil
+                or ((checkPos.x - prevPos.x) ^ 2 + (checkPos.z - prevPos.z) ^ 2) >= HUNT_WATER_MOVE_SQ
+            local due = s.huntCheckAt == nil or Clock.now < s.huntCheckAt
+                or (Clock.now - s.huntCheckAt) >= HUNT_WATER_RECHECK_S
+            if moved or due then
+                s.huntCheckAt = Clock.now
+                s.huntCheckPos = checkPos
+                if isInDeepWater(s.hunt, s.huntIsBackoff == true or allowFloat) then
+                    huntValid = false
+                elseif tp ~= nil then
+                    local samePos = tp == s.hunt or (tp.x == s.hunt.x and tp.y == s.hunt.y and tp.z == s.hunt.z)
+                    if not samePos and isInDeepWater(tp, allowFloat) then
+                        huntValid = false
+                    end
+                end
+            end
+        end
+    end
+    if huntValid and getSpotted(team, s.huntVehId) == nil then
+        huntValid = live ~= nil and enemyTarget(live, team)
+            and (s.huntEntity == nil or live.entity == s.huntEntity)
+            and ((live.position.x - me.feet.x) ^ 2 + (live.position.z - me.feet.z) ^ 2)
+                <= UNSPOTTED_HUNT_RANGE * UNSPOTTED_HUNT_RANGE
+    end
+    if not huntValid then
+        clearHunt(s, team, botId)
+    end
+end
+
+local function tryStartRocketScan(bot, soldier, s, me, deltaTime, team, botId, vehicles, launcherSlot, rounds, reviving)
+    local chosenTarget, chosenDist, chosenRead = nil, nil, false
+    local rocketAnyVisible, rocketBlockedVeh, rocketChecked, preMuzzleBlocked = false, false, false, false
+    local rocketVisId1, rocketVisCount = nil, 0
+
+    -- (Stat: which condition stops a bot with crewed enemy armour within ROCKET_RANGE from firing, by team.)
+    local anyInBand = false
+    local anyTooClose = false
+    for _, v in ipairs(vehicles) do
+        if enemyTarget(v, team) then
+            local d = math.sqrt((v.position.x - me.feet.x) ^ 2 + (v.position.z - me.feet.z) ^ 2)
+            if d <= ROCKET_MIN then
+                anyTooClose = true
+            elseif d < ROCKET_RANGE then
+                anyInBand = true
+            end
+        end
+    end
+    if anyInBand or anyTooClose then
+        local why
+        if not launcherSlot then
+            why = "noLauncher"
+        elseif rounds <= 0 then
+            why = "empty"
+        elseif reviving then
+            why = "reviving"
+        elseif s.cooldown > 0 or s.rocketCheck ~= nil then
+            why = "cooldown"
+        elseif not anyInBand then
+            why = "tooClose"
+        else
+            rocketChecked = true
+            local cand1, cand1D, cand2, cand2D, skippedBlocked
+            cand1, cand1D, cand2, cand2D, rocketAnyVisible, rocketBlockedVeh, rocketVisId1, rocketVisCount, skippedBlocked =
+                pickRocketTarget(me, team, botId, vehicles, s)
+            chosenTarget, chosenDist, chosenRead, preMuzzleBlocked =
+                selectClearRocketTarget(s, soldier, me, launcherSlot, cand1, cand1D, cand2, cand2D, skippedBlocked)
+            if chosenTarget then
+                why = "fires"
+            elseif preMuzzleBlocked then
+                why = "muzzleBlocked"
+            elseif not rocketAnyVisible then
+                why = "notInSight"
+            elseif rocketBlockedVeh then
+                why = "vehicleCap"
+            else
+                why = "notInSight"
+            end
+        end
+        Stats.Add("rocketGate_team" .. team .. "_" .. why)
+    end
+
+    if chosenTarget then
+        if not canClaimRocket(team, chosenTarget.id, botId) then
+            Stats.Add("rocketCappedPerVehicle")
+        else
+            touchRocketClaim(team, chosenTarget.id, botId, soldier)
+            clearPreDrawMuzzleBlocks(s)
+            s.muzzleBlockUntil = nil
+            if s.hunt or s.huntVehId then
+                clearHunt(s, team, botId)
+            end
+            s.putAwaySlot = nil
+            s.putAwayInHand = false
+            local m = s.missile
+            Log.Limited("missile data", string.format("%s launcher slot %d missile%s: %.0f m/s +%.1f m/s2 to %.0f for %.2f s, gravity %.2f",
+                bot.name, launcherSlot, chosenRead and "" or " (data not read - defaults)", m.launch, m.accel, m.maxSpeed, m.engineTime, m.gravity))
+            s.cooldown = ROCKET_COOLDOWN
+            s.rocket = { slot = launcherSlot, vehicleId = chosenTarget.id, entity = chosenTarget.entity,
+                team = team, soldier = soldier,
+                typeName = chosenTarget.type:match("[^/]+$") or chosenTarget.type,
+                point = chosenTarget.position + vector.create(0, 1.2, 0), velocityX = chosenTarget.velocityX or 0.0,
+                velocityZ = chosenTarget.velocityZ or 0.0, elapsed = 0.0,
+                countBefore = rounds, bestFacing = -1 }
+            Stats.Add("rocketsStarted")
+            Stats.Add("rocketsStarted_team" .. team)
+            Log.Limited("rocket start", string.format("%s firing a rocket at %s %.0f m away (%d left)", bot.name, s.rocket.typeName, chosenDist,
+                s.rocket.countBefore))
+            if updateRocket(bot, soldier, me, deltaTime) then
+                return true, rocketChecked, rocketAnyVisible, rocketVisId1, rocketVisCount
+            end
+        end
+    elseif rocketAnyVisible and rocketBlockedVeh then
+        Stats.Add("rocketCappedPerVehicle")
+    end
+    return false, rocketChecked, rocketAnyVisible, rocketVisId1, rocketVisCount
+end
+
+local function updateRocketHuntScan(bot, soldier, s, me, team, botId, squadKey, vehicles, launcherSlot, rounds, reviving,
+    rocketChecked, rocketAnyVisible, rocketVisId1, rocketVisCount)
+    -- A loaded launcher and no soldier in sight: fresh sightings require liveD <= SPOT_RANGE and line of sight;
+    -- long-range hunting (up to HUNT_RANGE) uses existing spotted records, while nearby unspotted enemy armour
+    -- within UNSPOTTED_HUNT_RANGE can also be hunted directly without broadcasting a team spot. Both paths share
+    -- the MAX_SQUADS_PER_VEHICLE squad cap and the stall release if a hunter fails to close in.
+    local prevVehId = s.huntVehId
+    local prevEntity = s.huntEntity
+    local prevSquadKey = s.huntSquadKey
+    local prevBestDist = s.huntBestDist
+    local prevStallTime = s.huntStallTime
+    local prevSpotPos = s.huntSpotPos
+    local prevMovePos = s.huntMovePos
+    local prevBackoff = s.huntIsBackoff == true
+    local prevHunt = s.hunt
+    local wasHunting = s.hunting
+    s.hunt = nil
+    s.huntVehId = nil
+    s.huntEntity = nil
+    s.huntSquadKey = nil
+    s.huntIsBackoff = false
+    if launcherSlot and not reviving and s.cooldown <= HUNT_COOLDOWN_READY and rounds > 0 then
+        local eye = nil
+        local bestVeh, bestSpot, bestD, bestSpotted = nil, nil, HUNT_RANGE, false
+        for _, v in ipairs(vehicles) do
+            if enemyTarget(v, team) then
+                local liveD = math.sqrt((v.position.x - me.feet.x) ^ 2 + (v.position.z - me.feet.z) ^ 2)
+                        local spot = getSpotted(team, v.id)
+                local skippedMuzzleThis = rocketChecked and scanSkippedMuzzle[v.id] == scanSeq
+                local checkedSight = rocketChecked and liveD > ROCKET_MIN and liveD < ROCKET_RANGE
+                local sawLive = false
+                if liveD <= SPOT_RANGE and not checkedSight
+                    and (not spot or liveD <= ROCKET_MIN or (Clock.now - spot.at) >= SPOT_RECHECK_S) then
+                    checkedSight = true
+                    if not eye then
+                        eye = me.feet + vector.create(0, EYE_HEIGHT, 0)
+                    end
+                    if inSight(eye, v.position + vector.create(0, 1.5, 0)) then
+                        noteSpotted(team, v.id, v.position, v.entity)
+                        spot = getSpotted(team, v.id)
+                        sawLive = true
+                    end
+                end
+                local huntPos, huntD, huntSpotted = nil, nil, false
+                if spot then
+                    local spotD = math.sqrt((spot.pos.x - me.feet.x) ^ 2 + (spot.pos.z - me.feet.z) ^ 2)
+                    -- Reached the last spotted area with no live sight of the target: clear the stale spot.
+                    if not sawLive and not skippedMuzzleThis and spotD <= HUNT_SPOT_CLEAR_DIST and (Clock.now - spot.at) >= HUNT_SPOT_CLEAR_AGE then
+                        local stillSeen = false
+                        if not checkedSight and liveD <= SPOT_RANGE then
+                            checkedSight = true
+                            if not eye then
+                                eye = me.feet + vector.create(0, EYE_HEIGHT, 0)
+                            end
+                            stillSeen = inSight(eye, v.position + vector.create(0, 1.5, 0))
+                        end
+                        if stillSeen then
+                            noteSpotted(team, v.id, v.position, v.entity)
+                            spot = getSpotted(team, v.id)
+                            spotD = math.sqrt((spot.pos.x - me.feet.x) ^ 2 + (spot.pos.z - me.feet.z) ^ 2)
+                            sawLive = true
+                        else
+                            clearUnseenSpot(team, v.id, botId)
+                            spot = nil
+                        end
+                    end
+                    if spot then
+                        huntPos, huntD, huntSpotted = spot.pos, spotD, true
+                    end
+                end
+                if not huntPos and liveD <= UNSPOTTED_HUNT_RANGE then
+                    huntPos, huntD, huntSpotted = v.position, liveD, false
+                end
+                local allowFloat = isAmphibiousVehicle(v)
+                if huntPos and huntD < bestD and not isHuntSkipped(s, v.id, v.entity)
+                    and canChaseTarget(bot, huntPos, team, allowFloat) then
+                    local closeNeed = huntD > HUNT_STOP
+                    if not closeNeed then
+                        if liveD <= ROCKET_MIN or liveD >= ROCKET_RANGE then
+                            closeNeed = true
+                        elseif isMuzzleRepositioning(s, v, me.feet) then
+                            closeNeed = true
+                        elseif rocketChecked then
+                            local visThis = rocketAnyVisible and scanVisible[v.id] == scanSeq
+                            closeNeed = not visThis
+                        elseif sawLive then
+                            closeNeed = false
+                        elseif checkedSight then
+                            closeNeed = true
+                        else
+                            checkedSight = true
+                            if not eye then
+                                eye = me.feet + vector.create(0, EYE_HEIGHT, 0)
+                            end
+                            if inSight(eye, v.position + vector.create(0, 1.5, 0)) then
+                                noteSpotted(team, v.id, v.position, v.entity)
+                                closeNeed = false
+                            else
+                                closeNeed = true
+                            end
+                        end
+                    end
+                    if closeNeed then
+                        local candGoal = computeHuntGoal(bot, s, v, huntPos, huntD, me, team,
+                            prevVehId, prevBackoff, prevHunt, false)
+                        if candGoal then
+                            if claimSquadSlot(team, v.id, squadKey, botId, bot.player, soldier, false) then
+                                bestVeh, bestSpot, bestD, bestSpotted = v, huntPos, huntD, huntSpotted
+                            else
+                                Stats.Add("rocketHuntCapped")
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if bestVeh and bestSpot then
+            local sameHunt = prevVehId == bestVeh.id and prevSquadKey == squadKey
+                and (prevEntity == nil or prevEntity == bestVeh.entity)
+            local nextBestDist = sameHunt and (prevBestDist or bestD) or bestD
+            local nextStallTime = sameHunt and (prevStallTime or 0.0) or 0.0
+            local nextSpotPos = sameHunt and (prevSpotPos or bestSpot) or bestSpot
+            local nextMovePos = sameHunt and (prevMovePos or me.feet) or me.feet
+            local stalled = false
+            local closed = bestD <= nextBestDist - HUNT_PROGRESS_M
+            local spotChased = false
+            if not closed and sameHunt then
+                local spotMoveSq = (bestSpot.x - nextSpotPos.x) ^ 2 + (bestSpot.z - nextSpotPos.z) ^ 2
+                local botMoveSq = (me.feet.x - nextMovePos.x) ^ 2 + (me.feet.z - nextMovePos.z) ^ 2
+                local progressSq = HUNT_PROGRESS_M * HUNT_PROGRESS_M
+                spotChased = spotMoveSq >= progressSq and botMoveSq >= progressSq
+            end
+            if closed or spotChased then
+                nextBestDist = bestD
+                nextStallTime = 0.0
+                nextSpotPos = bestSpot
+                nextMovePos = me.feet
+            elseif sameHunt and nextStallTime >= HUNT_STALL_S then
+                stalled = true
+                markHuntSkipped(s, bestVeh.id, bestVeh.entity)
+                Stats.Add("rocketHuntStalls")
+            end
+            if not stalled and claimSquadSlot(team, bestVeh.id, squadKey, botId, bot.player, soldier, true) then
+                if prevVehId and (prevVehId ~= bestVeh.id or prevSquadKey ~= squadKey) then
+                    releaseSquadMember(team, prevVehId, prevSquadKey, botId)
+                end
+                local goal, isBackoff = computeHuntGoal(bot, s, bestVeh, bestSpot, bestD, me, team,
+                    prevVehId, prevBackoff, prevHunt, true)
+                s.hunt = goal or bestSpot
+                s.huntVehId = bestVeh.id
+                s.huntEntity = bestVeh.entity
+                s.huntSquadKey = squadKey
+                s.huntBestDist = nextBestDist
+                s.huntStallTime = nextStallTime
+                s.huntSpotPos = nextSpotPos
+                s.huntMovePos = nextMovePos
+                s.huntCheckAt = Clock.now
+                s.huntCheckPos = bestVeh.position
+                s.huntIsBackoff = isBackoff
+                if not wasHunting then
+                    Stats.Add("rocketHunts")
+                    if not bestSpotted then
+                        Stats.Add("rocketHuntsUnspotted")
+                    end
+                    Log.Limited("rocket hunt", string.format("%s hunting %s enemy armour %.0f m away with its launcher",
+                        bot.name, bestSpotted and "spotted" or "nearby", bestD))
+                end
+            end
+        end
+        if not s.hunt and prevVehId and prevSquadKey ~= nil then
+            releaseSquadMember(team, prevVehId, prevSquadKey, botId)
+            s.huntBestDist = nil
+            s.huntStallTime = nil
+            s.huntSpotPos = nil
+            s.huntMovePos = nil
+            s.huntIsBackoff = false
+        end
+        s.hunting = s.hunt ~= nil
+    else
+        if prevVehId and prevSquadKey ~= nil then
+            releaseSquadMember(team, prevVehId, prevSquadKey, botId)
+        end
+        s.huntBestDist = nil
+        s.huntStallTime = nil
+        s.huntSpotPos = nil
+        s.huntMovePos = nil
+        s.huntIsBackoff = false
+        s.hunting = false
+    end
+end
+
 -- Each tick, from Combat.Update. Returns nil (nothing to do), "hold" (an action owns the view and the move) or
 -- "navigate", goal, sprint (walking to a mine spot / charging with a lunge mine).
 function AntiTank.Update(bot, soldier, combat, me, deltaTime)
@@ -1023,7 +1745,7 @@ function AntiTank.Update(bot, soldier, combat, me, deltaTime)
     local lungeSlot = slotOf(bot, isLunge)
     if scan and not s.lunge and not s.mine and not reviving and lungeSlot and s.lungeCooldown <= 0 and Weapon.SlotRounds(soldier, lungeSlot) > 0 then
         local target, d = enemyArmour(bot, me, 0, 45)
-        if target and not Game:IsOutsideCombatArea(target.position, bot.player.teamId) then
+        if target and canChaseTarget(bot, target.position, team, isAmphibiousVehicle(target)) then
             s.lunge = { slot = lungeSlot, vehicleId = target.id, typeName = target.type:match("[^/]+$") or target.type, elapsed = 0.0,
                 countBefore = Weapon.SlotRounds(soldier, lungeSlot) }
             Stats.Add("lungeCharges")
@@ -1043,9 +1765,11 @@ function AntiTank.Update(bot, soldier, combat, me, deltaTime)
     if not s.mine and not reviving and mineSlot and s.mineCooldown <= 0 and not combat.targetVisible
         and Weapon.SlotRounds(soldier, mineSlot) > 0 then
         if not s.mineGoal then
-            s.mineGoal = Vehicles.MineSpot(bot.player.teamId, me.feet)
-            s.mineWalk = 0.0
-            if not s.mineGoal then
+            local spot = Vehicles.MineSpot(team, me.feet)
+            if spot and canChaseTarget(bot, spot, team, true) then
+                s.mineGoal = spot
+                s.mineWalk = 0.0
+            else
                 s.mineCooldown = 5
             end
         end
@@ -1053,7 +1777,7 @@ function AntiTank.Update(bot, soldier, combat, me, deltaTime)
             s.mineWalk += deltaTime
             local g = s.mineGoal
             local d = math.sqrt((g.x - me.feet.x) ^ 2 + (g.z - me.feet.z) ^ 2)
-            if s.mineWalk > 30 then
+            if s.mineWalk > 30 or not canChaseTarget(bot, g, team, true) then
                 s.mineGoal, s.mineCooldown = nil, 15
             elseif d > 2.5 then
                 if s.hunt or s.huntVehId then
@@ -1067,49 +1791,7 @@ function AntiTank.Update(bot, soldier, combat, me, deltaTime)
             end
         end
     end
-    -- A spawn beacon: nobody in sight, 20-120 m from the nearest live objective, none of its own out - drop it at its feet.
-    s.beaconCooldown -= deltaTime
-    if s.beaconCheck and Clock.now >= s.beaconCheck.at then
-        local beacon = Vehicles.BeaconOf(bot.player)
-        Stats.Add(beacon and "beaconsSeen" or "beaconsNotSeen")
-        Log.Limited("beacon seen", beacon
-            and string.format("%s's spawn beacon is on the level at [%.1f, %.1f], %s deploys left", bot.name, beacon.position.x,
-                beacon.position.z, tostring(beacon.entity.isValid and beacon.entity.mobileSpawnsLeft))
-            or string.format("%s's spawn beacon (placed at [%.1f, %.1f]) is not among the level's %d beacons", bot.name,
-                s.beaconCheck.where.x, s.beaconCheck.where.z, #Vehicles.Beacons()))
-        s.beaconCheck = nil
-    end
-    local beaconSlot = slotOf(bot, isBeacon)
-    if not s.mine and not reviving and beaconSlot and s.beaconCooldown <= 0 and not combat.targetVisible
-        and Weapon.SlotRounds(soldier, beaconSlot) > 0 then
-        s.beaconCooldown = 5
-        -- The nearest live objective: an MCOM in plant modes, else a capturable flag (not an HQ base).
-        local nearest = 1e9
-        local function consider(p)
-            nearest = math.min(nearest, math.sqrt((p.x - me.feet.x) ^ 2 + (p.z - me.feet.z) ^ 2))
-        end
-        if GameMode.HasPlantObjectives() then
-            for _, m in ipairs(Mcoms.List()) do
-                if m.enabled and not m.destroyed then
-                    consider(m.position)
-                end
-            end
-        else
-            for _, p in ipairs(Points.List()) do
-                if Points.IsCapturable(p) and not Points.IsBase(p) then
-                    consider(p.position)
-                end
-            end
-        end
-        -- (Our policy, not a game rule: no beacon within 13 m of any team's beacon - placements fail near one - or near
-        -- an own spawn.)
-        local crowded = Vehicles.BeaconNear(nil, me.feet, 13) or BotSpawner.NearOwnSpawn(bot.player.teamId, me.feet, 25)
-        if nearest >= 20 and nearest <= 120 and not crowded and not Vehicles.BeaconOf(bot.player) then
-            s.mine = { slot = beaconSlot, beacon = true, mcomDistance = nearest, elapsed = 0.0,
-                countBefore = Weapon.SlotRounds(soldier, beaconSlot) }
-            Stats.Add("beaconPlacements")
-        end
-    end
+    tryBeaconPlacement(bot, soldier, s, me, deltaTime, combat, reviving)
     if s.mine then
         if s.hunt or s.huntVehId then
             clearHunt(s, team, bot.player.id)
@@ -1127,19 +1809,7 @@ function AntiTank.Update(bot, soldier, combat, me, deltaTime)
             clearHunt(s, team, botId)
         end
     elseif s.hunt then
-        local curSquadKey = squadKeyOf(bot)
-        local huntValid = s.huntVehId ~= nil and s.huntSquadKey == curSquadKey
-            and ownsSquadMember(team, s.huntVehId, curSquadKey, botId, soldier)
-        if huntValid and getSpotted(team, s.huntVehId) == nil then
-            local live = Vehicles.Find(s.huntVehId)
-            huntValid = live ~= nil and enemyTarget(live, team)
-                and (s.huntEntity == nil or live.entity == s.huntEntity)
-                and ((live.position.x - me.feet.x) ^ 2 + (live.position.z - me.feet.z) ^ 2)
-                    <= UNSPOTTED_HUNT_RANGE * UNSPOTTED_HUNT_RANGE
-        end
-        if not huntValid then
-            clearHunt(s, team, botId)
-        end
+        validateActiveHunt(bot, soldier, s, me, team, botId)
     end
     if scan then
         local vehicles = Vehicles.List()
@@ -1152,278 +1822,14 @@ function AntiTank.Update(bot, soldier, combat, me, deltaTime)
         local squadKey = squadKeyOf(bot)
         local launcherSlot = slotOf(bot, isLauncher)
         local rounds = launcherSlot and Weapon.SlotRounds(soldier, launcherSlot) or 0
-        local rocketTarget, rocketDist = nil, ROCKET_RANGE
-        local rocketAnyVisible, rocketBlockedVeh, rocketChecked = false, false, false
-        local rocketVisId1, rocketVisCount = nil, 0
-
-        -- (Stat: which condition stops a bot with crewed enemy armour within ROCKET_RANGE from firing, by team.)
-        local anyInBand = false
-        local anyTooClose = false
-        for _, v in ipairs(vehicles) do
-            if enemyTarget(v, team) then
-                local d = math.sqrt((v.position.x - me.feet.x) ^ 2 + (v.position.z - me.feet.z) ^ 2)
-                if d <= ROCKET_MIN then
-                    anyTooClose = true
-                elseif d < ROCKET_RANGE then
-                    anyInBand = true
-                end
-            end
+        local holding, rocketChecked, rocketAnyVisible, rocketVisId1, rocketVisCount =
+            tryStartRocketScan(bot, soldier, s, me, deltaTime, team, botId, vehicles, launcherSlot, rounds, reviving)
+        if holding then
+            return "hold"
         end
-        if anyInBand or anyTooClose then
-            local why
-            if not launcherSlot then
-                why = "noLauncher"
-            elseif rounds <= 0 then
-                why = "empty"
-            elseif reviving then
-                why = "reviving"
-            elseif s.cooldown > 0 or s.rocketCheck ~= nil then
-                why = "cooldown"
-            elseif not anyInBand then
-                why = "tooClose"
-            else
-                rocketChecked = true
-                rocketTarget, rocketDist, rocketAnyVisible, rocketBlockedVeh, rocketVisId1, rocketVisCount =
-                    pickRocketTarget(me, team, botId, vehicles)
-                if rocketTarget then
-                    why = "fires"
-                elseif not rocketAnyVisible then
-                    why = "notInSight"
-                elseif rocketBlockedVeh then
-                    why = "vehicleCap"
-                else
-                    why = "notInSight"
-                end
-            end
-            Stats.Add("rocketGate_team" .. team .. "_" .. why)
-        end
-
-        if not reviving and launcherSlot and s.cooldown <= 0 and not s.rocketCheck and rounds > 0 then
-            if anyInBand and not rocketChecked then
-                rocketChecked = true
-                rocketTarget, rocketDist, rocketAnyVisible, rocketBlockedVeh, rocketVisId1, rocketVisCount =
-                    pickRocketTarget(me, team, botId, vehicles)
-            end
-            if rocketTarget then
-                if not canClaimRocket(team, rocketTarget.id, botId) then
-                    Stats.Add("rocketCappedPerVehicle")
-                else
-                    touchRocketClaim(team, rocketTarget.id, botId, soldier)
-                    if s.hunt or s.huntVehId then
-                        clearHunt(s, team, botId)
-                    end
-                    s.putAwaySlot = nil
-                    s.putAwayInHand = false
-                    local read = readMissile(soldier, launcherSlot)
-                    s.missile = read or { launch = 30.0, accel = 62.5, maxSpeed = 150.0, engineTime = 4.0, gravity = 2.45 }
-                    local m = s.missile
-                    Log.Limited("missile data", string.format("%s launcher slot %d missile%s: %.0f m/s +%.1f m/s2 to %.0f for %.2f s, gravity %.2f",
-                        bot.name, launcherSlot, read and "" or " (data not read - defaults)", m.launch, m.accel, m.maxSpeed, m.engineTime, m.gravity))
-                    s.cooldown = ROCKET_COOLDOWN
-                    s.rocket = { slot = launcherSlot, vehicleId = rocketTarget.id, entity = rocketTarget.entity,
-                        team = team, soldier = soldier,
-                        typeName = rocketTarget.type:match("[^/]+$") or rocketTarget.type,
-                        point = rocketTarget.position + vector.create(0, 1.2, 0), velocityX = rocketTarget.velocityX or 0.0,
-                        velocityZ = rocketTarget.velocityZ or 0.0, elapsed = 0.0,
-                        countBefore = rounds, bestFacing = -1 }
-                    Stats.Add("rocketsStarted")
-                    Stats.Add("rocketsStarted_team" .. team)
-                    Log.Limited("rocket start", string.format("%s firing a rocket at %s %.0f m away (%d left)", bot.name, s.rocket.typeName, rocketDist,
-                        s.rocket.countBefore))
-                    if updateRocket(bot, soldier, me, deltaTime) then
-                        return "hold"
-                    end
-                end
-            elseif rocketAnyVisible and rocketBlockedVeh then
-                Stats.Add("rocketCappedPerVehicle")
-            end
-        end
-
-        -- A loaded launcher and no soldier in sight: fresh sightings require liveD <= SPOT_RANGE and line of sight;
-        -- long-range hunting (up to HUNT_RANGE) uses existing spotted records, while nearby unspotted enemy armour
-        -- within UNSPOTTED_HUNT_RANGE can also be hunted directly without broadcasting a team spot. Both paths share
-        -- the MAX_SQUADS_PER_VEHICLE squad cap and the stall release if a hunter fails to close in.
         if not combat.targetVisible then
-            local prevVehId = s.huntVehId
-            local prevEntity = s.huntEntity
-            local prevSquadKey = s.huntSquadKey
-            local prevBestDist = s.huntBestDist
-            local prevStallTime = s.huntStallTime
-            local prevSpotPos = s.huntSpotPos
-            local prevMovePos = s.huntMovePos
-            local wasHunting = s.hunting
-            s.hunt = nil
-            s.huntVehId = nil
-            s.huntEntity = nil
-            s.huntSquadKey = nil
-            if launcherSlot and not reviving and s.cooldown <= HUNT_COOLDOWN_READY and rounds > 0 then
-                local eye = nil
-                local bestVeh, bestSpot, bestD, bestSpotted = nil, nil, HUNT_RANGE, false
-                for _, v in ipairs(vehicles) do
-                    if enemyTarget(v, team) then
-                        local liveD = math.sqrt((v.position.x - me.feet.x) ^ 2 + (v.position.z - me.feet.z) ^ 2)
-                        local spot = getSpotted(team, v.id)
-                        local checkedSight = rocketChecked and liveD > ROCKET_MIN and liveD < ROCKET_RANGE
-                        local sawLive = false
-                        if liveD <= SPOT_RANGE and not checkedSight
-                            and (not spot or liveD <= ROCKET_MIN or (Clock.now - spot.at) >= SPOT_RECHECK_S) then
-                            checkedSight = true
-                            if not eye then
-                                eye = me.feet + vector.create(0, EYE_HEIGHT, 0)
-                            end
-                            if inSight(eye, v.position + vector.create(0, 1.5, 0)) then
-                                noteSpotted(team, v.id, v.position, v.entity)
-                                spot = getSpotted(team, v.id)
-                                sawLive = true
-                            end
-                        end
-                        local huntPos, huntD, huntSpotted = nil, nil, false
-                        if spot then
-                            local spotD = math.sqrt((spot.pos.x - me.feet.x) ^ 2 + (spot.pos.z - me.feet.z) ^ 2)
-                            -- Reached the last spotted area with no live sight of the target: clear the stale spot.
-                            if not sawLive and spotD <= HUNT_SPOT_CLEAR_DIST and (Clock.now - spot.at) >= HUNT_SPOT_CLEAR_AGE then
-                                local stillSeen = false
-                                if not checkedSight and liveD <= SPOT_RANGE then
-                                    checkedSight = true
-                                    if not eye then
-                                        eye = me.feet + vector.create(0, EYE_HEIGHT, 0)
-                                    end
-                                    stillSeen = inSight(eye, v.position + vector.create(0, 1.5, 0))
-                                end
-                                if stillSeen then
-                                    noteSpotted(team, v.id, v.position, v.entity)
-                                    spot = getSpotted(team, v.id)
-                                    spotD = math.sqrt((spot.pos.x - me.feet.x) ^ 2 + (spot.pos.z - me.feet.z) ^ 2)
-                                    sawLive = true
-                                else
-                                    clearUnseenSpot(team, v.id, botId)
-                                    spot = nil
-                                end
-                            end
-                            if spot then
-                                huntPos, huntD, huntSpotted = spot.pos, spotD, true
-                            end
-                        end
-                        if not huntPos and liveD <= UNSPOTTED_HUNT_RANGE then
-                            huntPos, huntD, huntSpotted = v.position, liveD, false
-                        end
-                        if huntPos and huntD < bestD and not isHuntSkipped(s, v.id, v.entity) then
-                            local closeNeed = huntD > HUNT_STOP
-                            if not closeNeed then
-                                if liveD <= ROCKET_MIN or liveD >= ROCKET_RANGE then
-                                    closeNeed = true
-                                elseif rocketChecked then
-                                    local visThis = false
-                                    if rocketAnyVisible then
-                                        if rocketVisCount == 1 then
-                                            visThis = v.id == rocketVisId1
-                                        elseif rocketVisCount >= 2 then
-                                            if not eye then
-                                                eye = me.feet + vector.create(0, EYE_HEIGHT, 0)
-                                            end
-                                            visThis = inSight(eye, v.position + vector.create(0, 1.5, 0))
-                                        end
-                                    end
-                                    closeNeed = not visThis
-                                elseif sawLive then
-                                    closeNeed = false
-                                elseif checkedSight then
-                                    closeNeed = true
-                                else
-                                    checkedSight = true
-                                    if not eye then
-                                        eye = me.feet + vector.create(0, EYE_HEIGHT, 0)
-                                    end
-                                    if inSight(eye, v.position + vector.create(0, 1.5, 0)) then
-                                        noteSpotted(team, v.id, v.position, v.entity)
-                                        closeNeed = false
-                                    else
-                                        closeNeed = true
-                                    end
-                                end
-                            end
-                            if closeNeed then
-                                if claimSquadSlot(team, v.id, squadKey, botId, bot.player, soldier, false) then
-                                    bestVeh, bestSpot, bestD, bestSpotted = v, huntPos, huntD, huntSpotted
-                                else
-                                    Stats.Add("rocketHuntCapped")
-                                end
-                            end
-                        end
-                    end
-                end
-                if bestVeh and bestSpot then
-                    local sameHunt = prevVehId == bestVeh.id and prevSquadKey == squadKey
-                        and (prevEntity == nil or prevEntity == bestVeh.entity)
-                    local nextBestDist = sameHunt and (prevBestDist or bestD) or bestD
-                    local nextStallTime = sameHunt and (prevStallTime or 0.0) or 0.0
-                    local nextSpotPos = sameHunt and (prevSpotPos or bestSpot) or bestSpot
-                    local nextMovePos = sameHunt and (prevMovePos or me.feet) or me.feet
-                    local stalled = false
-                    local closed = bestD <= nextBestDist - HUNT_PROGRESS_M
-                    local spotChased = false
-                    if not closed and sameHunt then
-                        local spotMoveSq = (bestSpot.x - nextSpotPos.x) ^ 2 + (bestSpot.z - nextSpotPos.z) ^ 2
-                        local botMoveSq = (me.feet.x - nextMovePos.x) ^ 2 + (me.feet.z - nextMovePos.z) ^ 2
-                        local progressSq = HUNT_PROGRESS_M * HUNT_PROGRESS_M
-                        spotChased = spotMoveSq >= progressSq and botMoveSq >= progressSq
-                    end
-                    if closed or spotChased then
-                        nextBestDist = bestD
-                        nextStallTime = 0.0
-                        nextSpotPos = bestSpot
-                        nextMovePos = me.feet
-                    elseif sameHunt and nextStallTime >= HUNT_STALL_S then
-                        stalled = true
-                        markHuntSkipped(s, bestVeh.id, bestVeh.entity)
-                        Stats.Add("rocketHuntStalls")
-                    end
-                    if not stalled and claimSquadSlot(team, bestVeh.id, squadKey, botId, bot.player, soldier, true) then
-                        if prevVehId and (prevVehId ~= bestVeh.id or prevSquadKey ~= squadKey) then
-                            releaseSquadMember(team, prevVehId, prevSquadKey, botId)
-                        end
-                        s.hunt = bestSpot
-                        s.huntVehId = bestVeh.id
-                        s.huntEntity = bestVeh.entity
-                        s.huntSquadKey = squadKey
-                        s.huntBestDist = nextBestDist
-                        s.huntStallTime = nextStallTime
-                        s.huntSpotPos = nextSpotPos
-                        s.huntMovePos = nextMovePos
-                        -- Too near to see it round a house or fire: back off along the line from it.
-                        if bestD < HUNT_BACK then
-                            local away = math.max(bestD, 0.5)
-                            s.hunt = bestSpot + vector.create((me.feet.x - bestSpot.x) / away * HUNT_BACK_TO, 0,
-                                (me.feet.z - bestSpot.z) / away * HUNT_BACK_TO)
-                        end
-                        if not wasHunting then
-                            Stats.Add("rocketHunts")
-                            if not bestSpotted then
-                                Stats.Add("rocketHuntsUnspotted")
-                            end
-                            Log.Limited("rocket hunt", string.format("%s hunting %s enemy armour %.0f m away with its launcher",
-                                bot.name, bestSpotted and "spotted" or "nearby", bestD))
-                        end
-                    end
-                end
-                if not s.hunt and prevVehId and prevSquadKey ~= nil then
-                    releaseSquadMember(team, prevVehId, prevSquadKey, botId)
-                    s.huntBestDist = nil
-                    s.huntStallTime = nil
-                    s.huntSpotPos = nil
-                    s.huntMovePos = nil
-                end
-                s.hunting = s.hunt ~= nil
-            else
-                if prevVehId and prevSquadKey ~= nil then
-                    releaseSquadMember(team, prevVehId, prevSquadKey, botId)
-                end
-                s.huntBestDist = nil
-                s.huntStallTime = nil
-                s.huntSpotPos = nil
-                s.huntMovePos = nil
-                s.hunting = false
-            end
+            updateRocketHuntScan(bot, soldier, s, me, team, botId, squadKey, vehicles, launcherSlot, rounds, reviving,
+                rocketChecked, rocketAnyVisible, rocketVisId1, rocketVisCount)
         end
     end
     if s.hunt then

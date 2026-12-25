@@ -12,14 +12,17 @@ local Vehicles = require('../Vehicles')
 local Director = {}
 
 local PERIOD = 1.0
+local FIRST_PERIOD = 0.85 -- phase-offsets Director after tick 1 away from Points (0.5/1.0), Fortify (0.65), and Revive (0.25)
 local LOG_PERIOD = 30.0
 
 local timer = 0.0
 local logTimer = 0.0
+local firstUpdate = true
 
 function Director.Reset()
     timer = 0.0
     logTimer = 0.0
+    firstUpdate = true
 end
 
 local function flat(a, b)
@@ -279,7 +282,12 @@ function Director.Update(bots, deltaTime, alive)
     if timer > 0 then
         return
     end
-    timer = PERIOD
+    local nextPeriod = firstUpdate and FIRST_PERIOD or PERIOD
+    firstUpdate = false
+    timer += nextPeriod
+    if timer <= 0 then
+        timer = nextPeriod
+    end
     local objectives = {}
     for _, p in ipairs(Points.List()) do
         if Points.IsCapturable(p) and not Points.IsBase(p) then

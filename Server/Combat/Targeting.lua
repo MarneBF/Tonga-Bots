@@ -25,6 +25,9 @@ local ALWAYS_NOTICE_RANGE = 8.0 -- any direction this close (footsteps, peripher
 local HEARING_RANGE = 50.0     -- gunfire heard toward the bot's goal; 30 m any way
 local SIGHT_GRACE = 0.6        -- seen again this soon after losing sight: still engaged
 local CARRIER_PRIORITY = 35.0  -- Airborne: the bomb carrier counts this many metres nearer, and is noticed twice as fast
+local HEARD_WATCH_MIN = 1.2 -- s minimum watch duration for out-of-sight gunfire
+local HEARD_WATCH_SPAN = 0.8 -- s random spread added to heard-gunfire watch duration
+local HEARD_WATCH_COOLDOWN = 6.0 -- s cooldown before another heard-gunfire watch can freeze navigation
 
 -- Damage taken since last tick: adds suppression, records the attacker, and if it isn't the visible target, makes its
 -- position the last-seen spot so the bot turns to the fire.
@@ -49,6 +52,12 @@ function Targeting.TakeHits(bot, combat, alive, me)
             if not (combat.targetVisible and combat.targetId == hit.attackerId) and attacker then
                 combat.lastSeen = attacker.position
                 combat.lastSeenTimer = math.max(combat.lastSeenTimer, 3.0)
+                combat.lastSeenHeard = false
+                combat.watchLastPos = nil
+                combat.watchStallTimer = 0.0
+                combat.watchWallBlocked = false
+                combat.watchWallProbed = false
+                combat.watchLastTick = nil
                 Stats.Add("unseenHitReactions")
                 local p = attacker.position
                 Log.Limited("unseen hit", string.format("%s hit by an enemy it can't see %.1f m away (%.0f damage) - turning toward the fire",
@@ -263,6 +272,12 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
             combat.lostTargetAt = Clock.now
             combat.lastSeen = target.position
             combat.lastSeenTimer = 2.5 + math.random() * 1.5
+            combat.lastSeenHeard = false
+            combat.watchLastPos = nil
+            combat.watchStallTimer = 0.0
+            combat.watchWallBlocked = false
+            combat.watchWallProbed = false
+            combat.watchLastTick = nil
             Stats.Add("targetsLost")
         end
         target = bestAny
@@ -276,10 +291,19 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
         if heard and combat.lastSeenTimer <= 0.5 and holding then
             Stats.Add("heardDuringHold")
         end
-        -- (Nor for a bot sent to revive: with constant gunfire it would never get there.)
-        if heard and combat.lastSeenTimer <= 0.5 and not holding and not bot.revive then
+        -- (Nor for a bot sent to revive: with constant gunfire it would never get there. Cooldown stops urban
+        -- background gunfire behind walls from endlessly refreshing the hold and freezing objective movement.)
+        if heard and combat.lastSeenTimer <= 0.5 and not holding and not bot.revive
+            and Clock.now >= (combat.heardWatchCooldownAt or 0) then
             combat.lastSeen = heard.position
-            combat.lastSeenTimer = 2.0 + math.random()
+            combat.lastSeenTimer = HEARD_WATCH_MIN + math.random() * HEARD_WATCH_SPAN
+            combat.lastSeenHeard = true
+            combat.heardWatchCooldownAt = Clock.now + HEARD_WATCH_COOLDOWN
+            combat.watchLastPos = nil
+            combat.watchStallTimer = 0.0
+            combat.watchWallBlocked = false
+            combat.watchWallProbed = false
+            combat.watchLastTick = nil
             Stats.Add("heardShots")
             Log.Limited("heard", string.format("%s heard gunfire %.1f m away (out of sight) - turning toward it", bot.name, heardDistance))
         end
