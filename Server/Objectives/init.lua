@@ -184,7 +184,7 @@ function Objectives.BeginTick(bots, deltaTime, alive)
     -- immediately inform the team commander and infantry combined-arms surge on the same tick.
     Reinforcements.Update(bots, deltaTime, alive, SquadLead)
     if flagMode() then -- (the flag director: Conquest and the sector flag phases only)
-        Director.Update(bots, deltaTime, alive, Reinforcements)
+        Director.Update(bots, deltaTime, alive, Reinforcements, Conquest.ReachableAnchor)
     end
 end
 

@@ -1289,6 +1289,14 @@ local function assign(alive, botsById)
             assignStationCursor[team] = 0
         end
     end
+    for id in pairs(previous) do
+        if not jobs[id] then
+            local b = botsById[id]
+            if b and b.build and b.build.kind ~= "vehicle" then
+                Build.Stop(b)
+            end
+        end
+    end
     syncBuiltOnOwners(jobs, nil)
 end
 
@@ -1643,11 +1651,17 @@ end
 function Fortify.Commit(bot, transform, enemy)
     local o = bot.objective
     if o and (o.escort ~= nil or o.retreating) then
+        if jobs[bot.player.id] then
+            jobs[bot.player.id] = nil
+            Build.Stop(bot)
+        end
         return false
     end
     local job = jobs[bot.player.id]
     local stationPoint = job and job.station and Points.Get(job.station.key) or nil
     if stationPoint and stationPoint.contested then
+        jobs[bot.player.id] = nil
+        Build.Stop(bot)
         return false
     end
     local target = job and (job.stand or job.at)

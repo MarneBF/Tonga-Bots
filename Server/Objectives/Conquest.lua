@@ -225,6 +225,28 @@ function Conquest.Reset()
     outsideProbeBudget.previewCount = 0
 end
 
+-- Returns a verified walkable anchor for `flag` (preferring learned lower-floor anchor or online insideSpots over the
+-- raw CapturePointEntity marker), plus `true` when raw flag.position is a known unreachable roof with no lower anchor.
+function Conquest.ReachableAnchor(flag)
+    if not flag or flag.key == nil then
+        return nil, false
+    end
+    local fc = floorCache[flag.key]
+    if fc then
+        if fc.anchor then
+            return fc.anchor, false
+        end
+        local spots = fc.insideSpots
+        if spots and #spots > 0 then
+            return spots[1], false
+        end
+        if fc.roofBadY and Clock.now < (fc.roofBadUntil or 0) then
+            return nil, true
+        end
+    end
+    return flag.position, false
+end
+
 local function flat(a, b)
     return math.sqrt((a.x - b.x) ^ 2 + (a.z - b.z) ^ 2)
 end

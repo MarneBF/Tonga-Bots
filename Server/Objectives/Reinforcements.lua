@@ -1927,12 +1927,15 @@ local function itemRawCues(it, prev)
         reservedActivated = prev.reservedPendingInUse[it.id] or 0
     end
     local deltaInUse = math.max(0, (it.inUse or 0) - (prev.inUse[it.id] or 0) - reservedActivated)
+    local ownedAt = prev.reservedOwned[it.id]
+    local reservedBlocked = ownedAt ~= nil
+        and (prev.hasInUse[it.id] == true or (Clock.now >= ownedAt and (Clock.now - ownedAt) <= OP_CFG.HUMAN_PREV_MAX_AGE))
     local stateJump = 0
     if (prevState == STATE_IDLE and it.state ~= STATE_IDLE and it.state ~= STATE_DISABLED)
         or (prevState == OP_CFG.STATE_COOLDOWN
             and (it.state == OP_CFG.STATE_RESERVED or it.state == OP_CFG.STATE_INUSE))
         or (prevState == OP_CFG.STATE_INUSE and it.state == OP_CFG.STATE_RESERVED)
-        or (prevState == OP_CFG.STATE_RESERVED and not prev.reservedOwned[it.id]
+        or (prevState == OP_CFG.STATE_RESERVED and not reservedBlocked
             and (it.state == OP_CFG.STATE_INUSE or it.state == OP_CFG.STATE_COOLDOWN)) then
         stateJump = 1
     end
@@ -1949,6 +1952,9 @@ local function snapshotHumanItems(prev, items, resetPrev, startSeq)
         for k in pairs(prev.inUse) do
             prev.inUse[k] = nil
         end
+        for k in pairs(prev.hasInUse) do
+            prev.hasInUse[k] = nil
+        end
         for k in pairs(prev.reservedPendingInUse) do
             prev.reservedPendingInUse[k] = nil
         end
@@ -1956,18 +1962,29 @@ local function snapshotHumanItems(prev, items, resetPrev, startSeq)
             prev.reservedOwned[k] = nil
         end
     end
+    local now = Clock.now
     for j = 1, #items do
         local it = items[j]
         if it and it.id ~= nil then
             local oldInUse = prev.inUse[it.id]
+            local hasInUse = it.inUse ~= nil
             local newInUse = it.inUse or 0
+            prev.hasInUse[it.id] = hasInUse
             if it.state == OP_CFG.STATE_RESERVED then
                 local prevPending = prev.reservedPendingInUse[it.id] or 0
-                local bump = oldInUse ~= nil and math.max(0, newInUse - oldInUse) or 0
-                if prevPending > 0 and bump >= prevPending then
-                    prev.reservedOwned[it.id] = nil
+                if hasInUse then
+                    local bump = oldInUse ~= nil and math.max(0, newInUse - oldInUse) or 0
+                    if prevPending > 0 and bump >= prevPending then
+                        prev.reservedOwned[it.id] = nil
+                    end
+                    prev.reservedPendingInUse[it.id] = math.max(0, prevPending - bump)
+                else
+                    local ownedAt = prev.reservedOwned[it.id]
+                    if ownedAt ~= nil and (now < ownedAt or (now - ownedAt) > OP_CFG.HUMAN_PREV_MAX_AGE) then
+                        prev.reservedOwned[it.id] = nil
+                        prev.reservedPendingInUse[it.id] = nil
+                    end
                 end
-                prev.reservedPendingInUse[it.id] = prevPending - bump
             else
                 prev.reservedPendingInUse[it.id] = nil
                 prev.reservedOwned[it.id] = nil
@@ -2084,6 +2101,7 @@ local function pollHumanCallIns(deltaTime, squadLead)
                                 wasAlive = aliveLeader,
                                 states = {},
                                 inUse = {},
+                                hasInUse = {},
                                 reservedPendingInUse = {},
                                 reservedOwned = {},
                             }
@@ -2217,7 +2235,7 @@ local function pollHumanCallIns(deltaTime, squadLead)
                 tp.reservedPendingInUse[id] = nil
             end
             if added > 0 or priorCalls > 0 then
-                tp.reservedOwned[id] = true
+                tp.reservedOwned[id] = now
             end
         end
         tp.callSeq = endSeq

@@ -345,6 +345,11 @@ local function flagAttackGoal(bot, team, feet)
     if not flag or not flag.key or not o.rush then
         return nil
     end
+    -- Yield to combined-arms blast retreat / V-1 staging so combat flagPush and #70 objectiveDash
+    -- never march artillery/V-1 callers or staging teammates back into their own blast radius.
+    if flag.reinfRetreating or (flag.reinfStaging ~= nil and flag.reinfStaging == flag.key) then
+        return nil
+    end
     local p = Points.Get(flag.key)
     if not p or not Points.IsCapturable(p) or Points.IsBase(p) or Points.Secured(p, team) then
         return nil

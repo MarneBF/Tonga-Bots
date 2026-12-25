@@ -15,6 +15,7 @@ local Vehicles = require('../Vehicles')
 
 local Director = {}
 local activeReinf = nil
+local activeAnchorFn = nil
 
 local PERIOD = 1.0
 local FIRST_PERIOD = 0.85 -- phase-offsets Director after tick 1 away from Points (0.5/1.0), Fortify (0.65), and Revive (0.25)
@@ -138,6 +139,10 @@ local REACH_LAST_BASE_DY = 4.0 -- m; base vertical displacement allowance for pe
 local REACH_LAST_DY_SPEED = 2.0 -- m/s; kinematic vertical speed allowance per elapsed second
 local REACH_LAST_MAX_DY = 24.0 -- m; upper vertical displacement cap invalidating per-leadId fallback memory
 local REACH_CACHE_MAX = 256 -- max cached (flag, quantized cell) entries across all flags
+local LINK_CACHE_TTL = 5.0 -- s; refresh interval for NavMesh:GetLinks() when NavMesh:HasLinks() is absent
+local FLOOR_DROP_PROBE_DY = 6.0 -- m; downward snap probe when raw flag.position fails reachability on multi-floor flags
+local FLOOR_DROP_MIN_DY = 2.0 -- m; minimum drop below raw flag.position to confirm a distinct lower capture floor
+local ANCHOR_SHIFT_DY = 1.5 -- m; vertical shift in resolved flag anchor that invalidates cached reachability
 local MAX_REACH_CACHE_COORD = 1e5 -- m; skip quantized 8 m cell cache beyond this radius to prevent double-precision key collisions
 local MAX_REACH_CHECKS_PER_TEAM = 12 -- hard per-team NavMesh:IsReachable query cap per 1 Hz Director update
 local LOCK_REACH_CHECKS_PER_TEAM = 6 -- per-team NavMesh:IsReachable share for 2-flag lock verification when free groups exist
@@ -166,6 +171,7 @@ local defState = { [1] = {}, [2] = {} }
 -- Quantized cell reachability cache and per-tick/per-team query budget state (cleared on Reset).
 local reach = {
     hasLinks = false,
+    linksAt = -1e9,
     tickChecks = 0,
     teamChecks = 0,
     missedCap = false,
@@ -174,6 +180,7 @@ local reach = {
     lockCursor = { [1] = 0, [2] = 0 },
     val = {},
     exp = {},
+    anchorY = {},
     lastVal = {},
     lastExp = {},
     lastX = {},
@@ -341,6 +348,7 @@ function Director.Reset()
     clearMap(defState[1])
     clearMap(defState[2])
     reach.hasLinks = false
+    reach.linksAt = -1e9
     reach.tickChecks = 0
     reach.teamChecks = 0
     reach.missedCap = false
@@ -351,6 +359,7 @@ function Director.Reset()
     reach.lockCursor[2] = 0
     reach.val = {}
     reach.exp = {}
+    reach.anchorY = {}
     reach.lastVal = {}
     reach.lastExp = {}
     reach.lastX = {}
@@ -389,6 +398,7 @@ function Director.Reset()
     scr.lockSqUsed = 0
     scr.sortObjectives = nil
     activeReinf = nil
+    activeAnchorFn = nil
 end
 
 local function flat(a, b)
@@ -733,6 +743,26 @@ local function recordLastReach(leadId, fk, disconnected, leadPos)
     reach.lastAt[slot] = now
 end
 
+local function refreshHasLinks()
+    if not NavMesh then
+        reach.hasLinks = false
+        return
+    end
+    if NavMesh.HasLinks ~= nil then
+        reach.hasLinks = NavMesh:HasLinks() == true
+        return
+    end
+    if NavMesh.GetLinks ~= nil then
+        if reach.linksAt < 0 or now < reach.linksAt or (now - reach.linksAt) >= LINK_CACHE_TTL then
+            local links = NavMesh:GetLinks()
+            reach.hasLinks = links ~= nil and #links > 0
+            reach.linksAt = now
+        end
+        return
+    end
+    reach.hasLinks = false
+end
+
 -- Check whether `leadPos` is navmesh-disconnected from `flag`, using a quantized 8 m / 3 m grid cache and hard query cap.
 -- Optional `teamCap` overrides MAX_REACH_CHECKS_PER_TEAM for budget-partitioned lock checks.
 local function isFlagDisconnected(leadPos, flag, leadId, teamCap)
@@ -744,6 +774,23 @@ local function isFlagDisconnected(leadPos, flag, leadId, teamCap)
         return false
     end
     local fk = flag.key
+    local probePos = flag.position
+    local usedRawMarker = true
+    if activeAnchorFn ~= nil then
+        local resolved, roofBad = activeAnchorFn(flag)
+        if roofBad or not isValidPos(resolved) then
+            return false
+        end
+        usedRawMarker = resolved == flag.position
+        probePos = resolved
+    end
+    local prevAnchorY = reach.anchorY[fk]
+    local probeY = isFinite(probePos.y) and probePos.y or 0.0
+    if prevAnchorY ~= nil and math.abs(probeY - prevAnchorY) > ANCHOR_SHIFT_DY then
+        reach.val[fk] = nil
+        reach.exp[fk] = nil
+    end
+    reach.anchorY[fk] = probeY
     local useCellCache = math.abs(leadPos.x) <= MAX_REACH_CACHE_COORD
         and math.abs(leadPos.z) <= MAX_REACH_CACHE_COORD
     local cellKey = nil
@@ -799,7 +846,18 @@ local function isFlagDisconnected(leadPos, flag, leadId, teamCap)
     end
     reach.teamChecks += 1
     reach.tickChecks += 1
-    local ok, bothOnMesh = NavMesh:IsReachable(leadPos, flag.position)
+    local ok, bothOnMesh = NavMesh:IsReachable(leadPos, probePos)
+    if not ok and bothOnMesh == true and usedRawMarker and NavMesh.Snap ~= nil then
+        -- Raw CapturePointEntity markers on multi-floor buildings can snap to an unreachable roof before Conquest
+        -- populates floorCache; probe one floor down so ground-capturable flags are never falsely excluded.
+        local lower = NavMesh:Snap(vector.create(probePos.x, probeY - FLOOR_DROP_PROBE_DY, probePos.z))
+        if lower and isFinite(lower.y) and lower.y < probeY - FLOOR_DROP_MIN_DY then
+            local lowOk, lowBoth = NavMesh:IsReachable(leadPos, lower)
+            if lowOk or lowBoth ~= true then
+                return false
+            end
+        end
+    end
     if bothOnMesh ~= true then
         if useCellCache and expMap and expMap[cellKey] ~= nil then
             expMap[cellKey] = nil
@@ -3771,7 +3829,7 @@ local function updateTeam(team, units, objectives, logNow)
 end
 
 -- Once per simulation tick; runs every PERIOD. bots: the bot list; alive: this tick's soldier snapshot (positions).
-function Director.Update(bots, deltaTime, alive, reinf)
+function Director.Update(bots, deltaTime, alive, reinf, anchorFn)
     if not isFinite(deltaTime) or deltaTime < 0 then
         deltaTime = 0.0
     end
@@ -3788,6 +3846,7 @@ function Director.Update(bots, deltaTime, alive, reinf)
     end
     now = isFinite(Clock.now) and Clock.now or 0.0
     activeReinf = reinf
+    activeAnchorFn = anchorFn
     local objectives = scr.objectives
     clearArray(objectives)
     local objCount = 0
@@ -3811,13 +3870,14 @@ function Director.Update(bots, deltaTime, alive, reinf)
     if objCount == 0 then
         clearAll(bots)
         activeReinf = nil
+        activeAnchorFn = nil
         return
     end
     local logNow = logTimer <= 0
     if logNow then
         logTimer = LOG_PERIOD
     end
-    reach.hasLinks = (NavMesh ~= nil and NavMesh.HasLinks ~= nil and NavMesh:HasLinks()) or false
+    refreshHasLinks()
     reach.tickChecks = 0
 
     local units = scr.units
@@ -3889,6 +3949,7 @@ function Director.Update(bots, deltaTime, alive, reinf)
     end
     scr.sortObjectives = nil
     activeReinf = nil
+    activeAnchorFn = nil
 end
 
 return Director
