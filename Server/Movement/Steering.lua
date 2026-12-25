@@ -105,8 +105,8 @@ local PHYS_STUCK = {
     BACKOFF_STEPS = { 2.0, 4.0, 8.0, 16.0 }, -- s escalating retry waits when all 3 directions fail
     CRUMB_CURSOR_TTL = 15.0, -- s validity of saved PickEscapeCrumb scan cursor at the same anchor
     CRUMB_CURSOR_RADIUS_SQ = 2.5 * 2.5, -- m^2 anchor radius for saved PickEscapeCrumb scan cursor
-    CRUMB_BLOCKED_TTL = 2.0, -- s short-TTL skip for ray-blocked crumbs at the same anchor
-    CRUMB_BLOCKED_CAP = 8, -- max bounded ray-blocked crumb entries per bot
+    CRUMB_BLOCKED_TTL = 10.0, -- s short-TTL skip for ray-blocked crumbs at the same anchor
+    CRUMB_BLOCKED_CAP = 12, -- max bounded ray-blocked crumb entries per bot (matches CRUMBS)
     LIFT_GUARD_RADIUS_SQ = 3.0 * 3.0, -- m^2 radius around a recent lift where re-marking is skipped
     LIFT_GUARD_DY = 2.5, -- m vertical band for recent obstacle lift guard
     LIFT_GUARD_TTL = 8.0, -- s window matching Navigator LIFT_COOLDOWN
@@ -2262,6 +2262,25 @@ local function stepUnwedgeProbe(bot, state, phys, transform, feet)
     return false
 end
 
+-- Shared context gate matching Bot:Update so Steering.Steer never starts or keeps a short crouch-unwedge during
+-- an active door exit, immediately after a door swing, while falling/airborne, or during interaction.
+local function unwedgeAllowedByContext(bot, state)
+    if bot.nav and bot.nav.doorExit ~= nil then
+        return false
+    end
+    local now = Clock.now
+    if state.doorActionAt ~= nil and now >= state.doorActionAt and (now - state.doorActionAt) < 0.35 then
+        return false
+    end
+    if bot.fall and ((bot.fall.time or 0.0) > 0.3 or bot.fall.airborneExit == true) then
+        return false
+    end
+    if bot.action and bot.action.interact then
+        return false
+    end
+    return true
+end
+
 -- Manages the mutually exclusive short crouch-unwedge / reverse / strafe escape on confirmed physical wedge:
 -- completes/fails active actions, probes at most one untried direction per tick, and writes crouch + world-projected
 -- movement inputs at Steering.Steer's normal move write so Bot:Update separation/bounds/water/combat/melee still run.
@@ -2271,9 +2290,13 @@ local function runUnwedgeStep(bot, state, transform, feet, deltaTime, keepView, 
     if not u then
         return false
     end
+    local allowed = canUnwedge == true and unwedgeAllowedByContext(bot, state)
     if u.active then
-        if not canUnwedge then
-            abortUnwedgeNonFailure(phys)
+        if not allowed then
+            if (state.lowCeilingHold or 0.0) <= 0.0 then
+                bot.wantCrouch = false
+            end
+            abortUnwedgeNonFailure(phys, false)
         else
             local udx, udz = feet.x - u.startX, feet.z - u.startZ
             local uDist = math.sqrt(udx * udx + udz * udz)
@@ -2317,10 +2340,17 @@ local function runUnwedgeStep(bot, state, transform, feet, deltaTime, keepView, 
             end
         end
     end
-    if not u.active and canUnwedge and u.pendingProbe
+    if not u.active and allowed and u.pendingProbe
         and ((phys.stage or 0) >= 2 or ((phys.stage or 0) >= 1 and u.hadOrdinaryRecovery))
         and Clock.now >= (phys.nextRetryAt or 0.0) and Clock.now >= (u.cooldownUntil or 0.0) then
-        stepUnwedgeProbe(bot, state, phys, transform, feet)
+        local nearAnchor = phys.anchorX == nil
+            or (((feet.x - phys.anchorX) ^ 2 + (feet.z - phys.anchorZ) ^ 2) < PHYS_STUCK.LEAVE_DIST_SQ
+                and math.abs(feet.y - (phys.anchorY or feet.y)) <= FLOOR_MISMATCH_DY)
+        if nearAnchor then
+            stepUnwedgeProbe(bot, state, phys, transform, feet)
+        else
+            u.pendingProbe = false
+        end
     end
     if not u.active then
         return false
@@ -2688,6 +2718,11 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath,
                 state.floorLockStall = 0
             end
             if distance < 0.5 then
+                local canCloseUnwedge = not boundsReturn and not windowMode and not backtracking and not state.onStairs
+                    and not state.water.swimming and not state.water.crossing and not nearDoor and not keepView and not bot.move.prone
+                if runUnwedgeStep(bot, state, transform, feet, deltaTime, keepView, canCloseUnwedge) then
+                    return
+                end
                 local hadRecovery = state.detourTimer > 0 or state.backtrackTimer > 0
                 if not hadRecovery
                     and ((not elevMismatch) or (not trustPath) or (bot.nav.floorLockCount or 0) > 2) then
@@ -2714,11 +2749,8 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath,
         else
             local canCloseUnwedge = not boundsReturn and not windowMode and not backtracking and not state.onStairs
                 and not state.water.swimming and not state.water.crossing and not nearDoor and not keepView and not bot.move.prone
-            if canCloseUnwedge and state.phys and (state.phys.stage or 0) >= 2 and state.phys.unwedge
-                and (state.phys.unwedge.active or state.phys.unwedge.pendingProbe) then
-                if runUnwedgeStep(bot, state, transform, feet, deltaTime, keepView, true) then
-                    return
-                end
+            if runUnwedgeStep(bot, state, transform, feet, deltaTime, keepView, canCloseUnwedge) then
+                return
             end
             state.floorLockStall = 0
             LocalNav.TickVaultState(state, feet, deltaTime)
