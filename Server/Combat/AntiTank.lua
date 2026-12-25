@@ -33,7 +33,8 @@ local ROCKET_MUZZLE_RETRY = 0.35 -- s between re-checks when cover blocks the dr
 local ROCKET_MUZZLE_MAX_BLOCKS = 2 -- blocked muzzle checks during draw before aborting to primary
 local ROCKET_MUZZLE_HUNT_HOLD = 4.0 -- s after a muzzle block during which rocket hunt repositions instead of stalling
 local ROCKET_MUZZLE_PRE_RETRY = 0.75 -- s before re-checking the same pre-draw muzzle-blocked target from the same spot
-local ROCKET_MUZZLE_PRE_COOLDOWN = 2.0 -- s cooldown after repeated pre-draw muzzle blocks on the same target/spot
+local ROCKET_MUZZLE_PRE_COOLDOWN = 0.75 -- s cooldown after repeated pre-draw muzzle blocks on the same target/spot
+local ROCKET_MUZZLE_ABORT_FLOOR = 2.0 -- s minimum local cooldown after mid-draw muzzle abort
 local ROCKET_MUZZLE_PRE_MAX_TRIES = 2 -- consecutive pre-draw blocks on the same target/spot before escalating cooldown
 local ROCKET_MUZZLE_MOVE_DIST = 1.5 -- m of bot movement that invalidates a cached pre-draw muzzle block
 local ROCKET_MUZZLE_TARGET_MOVE = 3.0 -- m of target movement that invalidates a cached pre-draw muzzle block
@@ -1434,7 +1435,7 @@ local function updateRocket(bot, soldier, me, deltaTime)
                     s.putAwaySlot = slot
                     s.putAwayInHand = currentSlot(soldier) == slot
                     s.putAwaySoldier = soldier
-                    noteMuzzleBlock(s, target, me.feet, me.eyeHeight, ROCKET_MUZZLE_PRE_COOLDOWN)
+                    noteMuzzleBlock(s, target, me.feet, me.eyeHeight, ROCKET_MUZZLE_ABORT_FLOOR)
                     s.rocket = nil
                     if r.firedWallAt ~= nil then
                         queueRocketCheck(s, bot, soldier, r)
