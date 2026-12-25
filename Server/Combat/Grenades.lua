@@ -2,6 +2,7 @@
 -- The arc comes from the grenade's own game data (launch speed, speed-by-pitch keys, gravity, blast), read once per life.
 -- A throw faces the point, pitches for the arc and presses the grenade key; never with a teammate near the point.
 
+local Behavior = require('../Behavior')
 local Clock = require('../Clock')
 local Log = require('../Log')
 local Stats = require('../Stats')
@@ -399,7 +400,7 @@ function Grenades.TrySmoke(bot, soldier, combat, me)
     end
     local revive = bot.revive
     local reviving = revive ~= nil and (revive.position.x - me.feet.x) ^ 2 + (revive.position.z - me.feet.z) ^ 2 < 400
-    if combat.suppression <= 0.7 and not reviving then
+    if combat.suppression <= 0.7 - 0.22 * Behavior.For(bot.player.teamId).cover and not reviving then
         return false
     end
     -- The smoke grenade first (a throw: its cooldown and the revive rule apply), else the launcher; 30 s either way.

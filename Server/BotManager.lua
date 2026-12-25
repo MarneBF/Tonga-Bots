@@ -1,6 +1,7 @@
 -- The bot list: creates and removes bots (PlayerManager:CreatePlayer / DeletePlayer), respawns dead ones and runs
 -- every living bot's brain each server tick.
 
+local Behavior = require('Behavior')
 local Config = require('../Shared/Config')
 local Clock = require('Clock')
 local Log = require('Log')
@@ -389,7 +390,7 @@ function BotManager.Add(count, teamId)
         assignSquad(bot)
         -- Spawned by the tick loop, not here (64 spawns in one tick stall the server). Logins are staggered and the
         -- respawn timer starts at a random point, so bots don't all land on the same spawn spots.
-        bot.deadTime = math.random() * Config.RespawnDelay - made * loginStagger()
+        bot.deadTime = math.random() * Behavior.For(bot.player.teamId).respawn - made * loginStagger()
         made += 1
     end
     return made, perTeam[1], perTeam[2]
@@ -525,7 +526,7 @@ function BotManager.OnLevelLoaded()
         bot.wasDown = false
         bot.heldForReviver = false
         bot:ForgetLevel()
-        bot.deadTime = math.random() * Config.RespawnDelay - (index - 1) * loginStagger()
+        bot.deadTime = math.random() * Behavior.For(bot.player.teamId).respawn - (index - 1) * loginStagger()
     end
 end
 
@@ -1021,7 +1022,7 @@ function BotManager.OnEngineUpdate(deltaTime)
             end
             bot.wasDown = true
             -- (Final Stand: no respawn, so a downed bot never gives up; the game's own man-down time ends it.)
-            local giveUpAfter = GameMode.IsFinalStand() and math.huge or Config.GiveUpSeconds
+            local giveUpAfter = GameMode.IsFinalStand() and math.huge or Behavior.For(bot.player.teamId).giveup
             -- (Airborne's defenders wait longer: they gave up far more often, leaving the guns unguarded.)
             if GameMode.IsAirborne() and bot.player.teamId ~= Mcoms.Teams() then
                 giveUpAfter = AIRBORNE_DEFENDER_GIVE_UP
@@ -1052,13 +1053,14 @@ function BotManager.OnEngineUpdate(deltaTime)
             bot.deadTime += elapsed
             bot.thinkTime = 0.0
             -- (Over this tick's spawns: it keeps its time and goes on a later tick.)
+            local respawnDelay = Behavior.For(bot.player.teamId).respawn
             if bot.tankDeploy then
                 -- A tank deploy under way: in once its blueprint is in (TankDeploys).
                 TankDeploys.Continue(bot, elapsed)
-            elseif bot.deadTime >= Config.RespawnDelay and tickIndex - lastSpawnTick >= SPAWN_EVERY_TICKS * stride / 2 then
-                -- Up to 3 bot tanks a team from the HQ spawners, else on foot. Every spawn waits until the game allows
+            elseif bot.deadTime >= respawnDelay and tickIndex - lastSpawnTick >= SPAWN_EVERY_TICKS * stride / 2 then
+                -- By default, up to 3 bot tanks a team from the HQ spawners, else on foot. Every spawn waits until the game allows
                 -- the bot to deploy, up to 10 s more.
-                if not bot.player.isSpawnAllowed and bot.deadTime < Config.RespawnDelay + 10 then
+                if not bot.player.isSpawnAllowed and bot.deadTime < respawnDelay + 10 then
                     Stats.Add("spawnWaitsForGame")
                 else
                     -- (Asked only once the bot may spawn: it walks every vehicle, and bots wait seconds for the game.)
@@ -1079,7 +1081,7 @@ function BotManager.OnEngineUpdate(deltaTime)
                     spawnWork += os.clock() - spawnStart
                     Perf.Stop("spawn", start)
                 end
-            elseif bot.deadTime >= Config.RespawnDelay then
+            elseif bot.deadTime >= respawnDelay then
                 Stats.Add("spawnsDeferred")
             end
         end

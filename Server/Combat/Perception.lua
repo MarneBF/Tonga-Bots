@@ -34,9 +34,52 @@ end
 -- Enemies a team's bots have in sight (the game's spotting marks them for the whole team): enemy id -> { team, position,
 -- at }. A defender watches the nearest one instead of the attackers' HQ (Conquest's threat).
 local spotted = {}
+local hotspots = {}
 
 function Perception.NoteSpotted(team, soldier)
-    spotted[soldier.id] = { team = team, position = soldier.position, at = Clock.now }
+    spotted[soldier.id] = { team = team, position = soldier.position, at = Clock.now,
+        fwdX = soldier.fwdX or 0, fwdZ = soldier.fwdZ or 0 }
+end
+
+-- Recent team sightings only. One record per enemy, regardless of how many bots saw it.
+-- Bound the influence of a crowd, and remember its facing for a possible rear approach.
+function Perception.Contact(team, at)
+    local count, x, z = 0, 0, 0
+    for id, s in pairs(spotted) do
+        local age = Clock.now - s.at
+        if age > 30 then
+            spotted[id] = nil
+        elseif s.team == team and age <= 12 and flatDistSq(at, s.position) <= 55 * 55 then
+            local weight = age <= 6 and 1 or 0.5
+            count += weight
+            x += s.fwdX * weight
+            z += s.fwdZ * weight
+        end
+    end
+    local length = math.sqrt(x * x + z * z)
+    if length > 0.3 * count then
+        return count / (count + 2), x / length, z / length
+    end
+    return count / (count + 2)
+end
+
+-- Cache the densest group for two seconds per team. A lone sighting is not a battle.
+function Perception.Hotspot(team)
+    local cached = hotspots[team]
+    if cached and Clock.now < cached.untilTime then
+        return cached.position
+    end
+    local best, score = nil, 0.49
+    for _, s in pairs(spotted) do
+        if s.team == team and Clock.now - s.at <= 6 then
+            local heat = Perception.Contact(team, s.position)
+            if heat > score then
+                best, score = s.position, heat
+            end
+        end
+    end
+    hotspots[team] = { position = best, untilTime = Clock.now + 2 }
+    return best
 end
 
 -- The nearest enemy `team`'s bots saw in the last `maxAge` s within `maxDistance` m of `near`, or nil.
@@ -144,6 +187,7 @@ function Perception.ResetLast()
     lastEntry = {}
     exposedPostCache = {}
     spotted = {}
+    hotspots = {}
     shotStates = {}
     hurtAt = {}
     lastPruneAt = 0.0

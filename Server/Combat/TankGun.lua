@@ -3,6 +3,7 @@
 -- The main gun aims with the engine's aim-at from the seat, moves at a turret's rate within its limits, fires once laid
 -- with a clear line, and the tank stops for its target until it has had no shot for DRIVE_ON_AFTER s.
 
+local Behavior = require('../Behavior')
 local Clock = require('../Clock')
 local Log = require('../Log')
 local Stats = require('../Stats')
@@ -1120,6 +1121,7 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount, holdFire)
             local swing = g.gunnerYaw and math.abs(wrapPi(targetRel - g.gunnerYaw)) or 0
             local baseReact = fixedMount and STATIONARY_REACT_BASE or GUNNER_REACT_BASE
             g.reaction = baseReact + math.random() * GUNNER_REACT_VAR + (targetDist / 100.0) * GUNNER_REACT_PER_100M + swing / GUNNER_TRAVERSE
+            g.reaction *= Behavior.For(bot.player.teamId).reactionScale
             g.burstActive, g.burstTimer = false, 0.0
             g.lineTimer = 0 -- (check the new line now, not the last target's)
             Stats.Add("tankTargets")

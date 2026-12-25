@@ -1,6 +1,7 @@
 -- Fortifications round held flags (flag modes): every REFRESH s each unbuilt supply / repair station, then other
 -- fortifications, gets the team's nearest free bot, up to TEAM_JOBS at once. The building itself is Build.Step.
 
+local Behavior = require('../Behavior')
 local Clock = require('../Clock')
 local Log = require('../Log')
 local Stats = require('../Stats')
@@ -269,6 +270,10 @@ end
 -- The team's stations to build now: by an active (capturable or staging) flag it holds in the combat area, enabled,
 -- unfinished, open to it, not part-built by the other team, and one the game's build tool takes.
 local function stationsFor(team)
+    local willingness = Behavior.For(team).engineer
+    local stationLimit = TEAM_JOBS + math.round(willingness * 2)
+    local emplacementLimit = TEAM_EMPLACEMENT_JOBS + math.round(willingness)
+    local fortLimit = TEAM_FORT_JOBS + math.round(willingness * 3)
     local list = {}
     local stationCount, emplacementCount, fortCount = 0, 0, 0
     local perFlag, perFlagEmplacement = {}, {}
@@ -278,11 +283,11 @@ local function stationsFor(team)
         -- (Stations first, then emplacements up to TEAM_EMPLACEMENT_JOBS, then regular forts up to TEAM_FORT_JOBS.)
         local room
         if s.emplacement then
-            room = emplacementCount < TEAM_EMPLACEMENT_JOBS and (perFlagEmplacement[s.key] or 0) < FLAG_EMPLACEMENT_JOBS
+            room = emplacementCount < emplacementLimit and (perFlagEmplacement[s.key] or 0) < FLAG_EMPLACEMENT_JOBS
         elseif s.fort then
-            room = fortCount < TEAM_FORT_JOBS and (perFlag[s.key] or 0) < FLAG_FORT_JOBS
+            room = fortCount < fortLimit and (perFlag[s.key] or 0) < FLAG_FORT_JOBS
         else
-            room = stationCount < TEAM_JOBS
+            room = stationCount < stationLimit
         end
         if room and p and Points.Secured(p, team) and (Points.IsCapturable(p) or Points.IsStaging(p))
             and p.position and not Game:IsOutsideCombatArea(p.position, team)
@@ -301,7 +306,7 @@ local function stationsFor(team)
                 else
                     stationCount += 1
                 end
-                if stationCount >= TEAM_JOBS and emplacementCount >= TEAM_EMPLACEMENT_JOBS and fortCount >= TEAM_FORT_JOBS then
+                if stationCount >= stationLimit and emplacementCount >= emplacementLimit and fortCount >= fortLimit then
                     break
                 end
             end
@@ -312,7 +317,7 @@ end
 
 -- A bot free for a station: not in a build test, not escorting a squad leader, not retreating, not capturing an unsecured flag.
 local function free(bot, feet)
-    if bot.buildTest then
+    if bot.buildTest or (bot.order and bot.order.kind ~= "objective") then
         return false
     end
     local o = bot.objective
@@ -377,7 +382,7 @@ local function assign(alive, botsById)
                     cost -= SUPPORT_BONUS
                 end
                 local barred = not keeping and isBarred(entry.id, id, sk)
-                if floorOk and d <= ASSIGN_RANGE and cost < bestCost and not barred and (support or not specialized) then
+                if floorOk and d <= ASSIGN_RANGE * (1 + 0.5 * Behavior.For(team).engineer) and cost < bestCost and not barred and (support or not specialized) then
                     best, bestCost, bestIndex = entry, cost, index
                 end
             end

@@ -2,6 +2,7 @@
 -- 8 m and its attacker), a noticing delay, a short sight grace, the last-seen spot and gunfire heard out of sight.
 -- The scan rate and sight checks per scan follow the load (Governor).
 
+local Behavior = require('../Behavior')
 local Clock = require('../Clock')
 local GameMode = require('../Objectives/GameMode')
 local Mcoms = require('../Objectives/Mcoms')
@@ -20,7 +21,6 @@ local headSample = 0 -- (the sightHeadOnly sample count)
 
 local ENGAGE_RANGE = 100.0     -- metres
 local ATTACKER_RANGE = 150.0   -- ... for the one shooting at this bot
-local VIEW_CONE_COS = 0.5      -- 120 degree field of view for noticing enemies
 local ALWAYS_NOTICE_RANGE = 8.0 -- any direction this close (footsteps, peripheral)
 local HEARING_RANGE = 50.0     -- gunfire heard toward the bot's goal; 30 m any way
 local SIGHT_GRACE = 0.6        -- seen again this soon after losing sight: still engaged
@@ -89,6 +89,12 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
     local plantMode = GameMode.HasPlantObjectives()
     local airborne = GameMode.IsAirborne()
     local candidates = {}
+    local profile = Behavior.For(me.team)
+    local engageRange = ENGAGE_RANGE * profile.rangeScale
+    local attackerRange = ATTACKER_RANGE * (1 + 0.35 * profile.range)
+    local peripheralRange = ALWAYS_NOTICE_RANGE * (1 + 0.5 * profile.awareness)
+    local hearing = (1 + 0.4 * profile.awareness) * (1 + 0.35 * profile.battle)
+    local memory = (1 + 0.35 * profile.awareness) * (objective and profile.distraction or (1 + 0.4 * profile.battle))
     for _, soldier in ipairs(alive) do
         -- (Not one in a vehicle: its soldier transform can be far off the seat. Main guns use their own list - TankGun.)
         if soldier.id == me.id or soldier.team == me.team or (soldier.team ~= 1 and soldier.team ~= 2) or soldier.inVehicle then
@@ -102,12 +108,12 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
             bestAny, bestAnyDistance = soldier, distance
         end
         local isAttacker = combat.attackerTimer > 0 and soldier.id == combat.attackerId
-        if distance >= (isAttacker and ATTACKER_RANGE or ENGAGE_RANGE) then
+        if distance >= (isAttacker and attackerRange or engageRange) then
             continue
         end
         local isCurrent = soldier.id == combat.targetId and combat.targetVisible
         local cosAngle = horizontalTo > 1e-3 and (fwdX * hx + fwdZ * hz) / horizontalTo or 1
-        local inCone = cosAngle > VIEW_CONE_COS
+        local inCone = cosAngle > profile.viewCos
         -- Gunfire heard: within 30 m any way, 50 m toward the bot's goal. No 50 m in Rush: bots heading to the MCOM
         -- turned to gunfire constantly and stopped to watch.
         local towardObjective = false
@@ -115,10 +121,10 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
             local ox, oz = objective.x - feet.x, objective.z - feet.z
             towardObjective = hx * ox + hz * oz > 0.5 * horizontalTo * math.max(math.sqrt(ox * ox + oz * oz), 1e-3)
         end
-        if soldier.firing and horizontalTo < (towardObjective and HEARING_RANGE or 30) and horizontalTo < heardDistance then
+        if soldier.firing and horizontalTo < (towardObjective and HEARING_RANGE or 30) * hearing and horizontalTo < heardDistance then
             heard, heardDistance = soldier, horizontalTo
         end
-        if not inCone and horizontalTo > ALWAYS_NOTICE_RANGE and not isAttacker and not isCurrent then
+        if not inCone and horizontalTo > peripheralRange and not isAttacker and not isCurrent then
             continue
         end
         -- Score in metres: distance, plus turn needed (up to +30 m behind), minus bonuses for the attacker, the current
@@ -187,7 +193,7 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
         local soldier = best.soldier
         if soldier.id == combat.targetId and combat.targetVisible then
             engage = true
-        elseif soldier.id == combat.lostTargetId and Clock.now - combat.lostTargetAt < SIGHT_GRACE then
+        elseif soldier.id == combat.lostTargetId and Clock.now - combat.lostTargetAt < SIGHT_GRACE * (1 + 0.6 * profile.awareness) then
             engage = true -- seen again right after losing sight (a post, a passing soldier): no new notice delay
             Stats.Add("sightGraceReacquires")
         else
@@ -205,7 +211,7 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
             entry.at = Clock.now
             combat.noticeId = soldier.id
             combat.noticeProgress = entry.progress
-            local need = 0.1 + best.distance * 0.008
+            local need = (0.1 + best.distance * 0.008) * (1 - 0.5 * profile.awareness)
             if Perception.IsProne(soldier.pose) then
                 need *= 2
             end
@@ -262,7 +268,7 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
             combat.lostTargetId = target.id
             combat.lostTargetAt = Clock.now
             combat.lastSeen = target.position
-            combat.lastSeenTimer = 2.5 + math.random() * 1.5
+            combat.lastSeenTimer = (2.5 + math.random() * 1.5) * memory
             Stats.Add("targetsLost")
         end
         target = bestAny
@@ -279,15 +285,15 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
         -- (Nor for a bot sent to revive: with constant gunfire it would never get there.)
         if heard and combat.lastSeenTimer <= 0.5 and not holding and not bot.revive then
             combat.lastSeen = heard.position
-            combat.lastSeenTimer = 2.0 + math.random()
+            combat.lastSeenTimer = (2.0 + math.random()) * memory
             Stats.Add("heardShots")
             Log.Limited("heard", string.format("%s heard gunfire %.1f m away (out of sight) - turning toward it", bot.name, heardDistance))
         end
     end
     -- Keep DrawShotError's settle/burst-scaled aim error while actively engaged on the current target.
     if not (combat.targetVisible and combat.engagedId ~= nil and combat.engagedId == combat.targetId) then
-        combat.aimErrorTargetYaw = Aiming.Normal(Aiming.AIM_ERROR_SIGMA)
-        combat.aimErrorTargetPitch = Aiming.Normal(Aiming.AIM_ERROR_SIGMA)
+        combat.aimErrorTargetYaw = Aiming.Normal(Aiming.AIM_ERROR_SIGMA * profile.errorScale)
+        combat.aimErrorTargetPitch = Aiming.Normal(Aiming.AIM_ERROR_SIGMA * profile.errorScale)
     end
     return target
 end
