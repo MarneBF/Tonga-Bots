@@ -54,6 +54,7 @@ function Objectives.OnLevelLoaded()
     Fortify.Reset()
     RepairVehicles.Reset()
     FinalStand.Reset()
+    SquadLead.Reset()
     Reinforcements.Reset()
 end
 
@@ -178,10 +179,13 @@ function Objectives.BeginTick(bots, deltaTime, alive)
         end
     end
     tick.assigned, tick.insideByTeam = assigned, insideByTeam
+    tick.reinf = Reinforcements
+    -- Update squad reinforcements before Director so live bot/human smoke, artillery, and V-1 call-ins
+    -- immediately inform the team commander and infantry combined-arms surge on the same tick.
+    Reinforcements.Update(bots, deltaTime, alive, SquadLead)
     if flagMode() then -- (the flag director: Conquest and the sector flag phases only)
-        Director.Update(bots, deltaTime, alive)
+        Director.Update(bots, deltaTime, alive, Reinforcements)
     end
-    Reinforcements.Update(bots, deltaTime, alive)
 end
 
 -- Before combat: the retreat check and the flag choice. Returns where the bot heads (Targeting hears gunfire toward it
@@ -209,7 +213,7 @@ function Objectives.Think(bot, transform, deltaTime)
     -- In a human-led squad: the leader's flag, else with the leader (SquadLead; not in the plant modes or Final Stand).
     local leaderGoal = nil
     if not GameMode.HasPlantObjectives() and not GameMode.IsFinalStand() then
-        leaderGoal = SquadLead.Think(bot)
+        leaderGoal = SquadLead.Think(bot, Reinforcements)
     else
         o.escort = nil
     end

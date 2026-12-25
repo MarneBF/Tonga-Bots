@@ -25,6 +25,7 @@ local RESCUE_LIMIT = 4 -- defenders or responders per threatened flag
 local RESCUE_RANGE = 150.0 -- m for a flag short of assignments
 local NEAR_RESCUE_RANGE = 60.0 -- m for local relief when assigned guards are far away
 local RESCUE_TIME = 8.0 -- s before reconsidering an active rescue
+local REINF_FAST_PIVOT_DIST = 135.0 -- m max distance for combined-arms fast pivot to a supported director flag
 local ROOF_DEMOTE_DY = 2.5 -- m tolerance to match an unreachable roof goal against cached topY
 local ROOF_SKIP_DY = 2.0 -- m vertical clearance below an invalidated roof surface
 local ROOF_WITNESS_MIN_DIST = 3.5 -- m flat separation from a bad spot for a verified inside spot to prove the floor is real
@@ -2125,6 +2126,12 @@ function Conquest.NewState()
         captureProgressFor = nil, captureProgressAt = 0.0,
         flankFor = nil, flankActive = false, flankDone = false, flankPoint = nil, flankBoatLandedAt = nil,
         flankLastWetAt = nil, flankDryUntil = 0.0,
+        reinfStaging = nil, reinfRetreating = nil, reinfRetreatSpot = nil,
+        reinfRetreatOwner = {},
+        reinfRetreatTargetX = nil, reinfRetreatTargetZ = nil,
+        reinfRetreatPickAt = 0.0, reinfRetreatCursor = 0,
+        reinfRetreatStartDist = 0.0,
+        reinfRetreatFailBase = 0, reinfRetreatNeedsRepick = false,
         insideFailAt = 0.0, insideFailX = nil, insideFailZ = nil,
         insideSkipAt = 0.0, insideSkipFc = nil, insideSkipX = nil, insideSkipY = nil, insideSkipZ = nil,
         insideSkipVer = -1, insideSkipBadVer = -1, insideSkipDup = nil, insideSkipMinY = nil, insideSkipMaxY = nil,
@@ -2232,6 +2239,16 @@ local function newObjective(flag)
     flag.flankActive = false
     flag.flankDone = false
     flag.flankPoint = nil
+    flag.reinfStaging = nil
+    flag.reinfRetreating = nil
+    flag.reinfRetreatSpot = nil
+    flag.reinfRetreatTargetX = nil
+    flag.reinfRetreatTargetZ = nil
+    flag.reinfRetreatPickAt = 0.0
+    flag.reinfRetreatCursor = 0
+    flag.reinfRetreatStartDist = 0.0
+    flag.reinfRetreatFailBase = 0
+    flag.reinfRetreatNeedsRepick = false
 end
 
 local function available(bot)
@@ -2339,7 +2356,9 @@ local function setFlag(bot, point, tick, rescuing)
         return
     end
     if flag.key ~= nil and bot.nav
-        and (bot.nav.goalOwner == flag or (flag.supportOwner ~= nil and bot.nav.goalOwner == flag.supportOwner))
+        and (bot.nav.goalOwner == flag
+            or (flag.supportOwner ~= nil and bot.nav.goalOwner == flag.supportOwner)
+            or (flag.reinfRetreatOwner ~= nil and bot.nav.goalOwner == flag.reinfRetreatOwner))
         and Navigator.ResetTask then
         Navigator.ResetTask(bot, nil)
     end
@@ -2435,6 +2454,16 @@ local function setFlag(bot, point, tick, rescuing)
     flag.flankActive = false
     flag.flankDone = false
     flag.flankPoint = nil
+    flag.reinfStaging = nil
+    flag.reinfRetreating = nil
+    flag.reinfRetreatSpot = nil
+    flag.reinfRetreatTargetX = nil
+    flag.reinfRetreatTargetZ = nil
+    flag.reinfRetreatPickAt = 0.0
+    flag.reinfRetreatCursor = 0
+    flag.reinfRetreatStartDist = 0.0
+    flag.reinfRetreatFailBase = 0
+    flag.reinfRetreatNeedsRepick = false
     local counts = tick.assigned[bot.player.teamId]
     if counts then
         if flag.key and counts[flag.key] then
@@ -2556,12 +2585,32 @@ function Conquest.Choose(bot, feet, deltaTime, tick)
         local orderedAway = orderedPoint ~= nil
             and (Points.IsCapturable(orderedPoint) or Points.IsStaging(orderedPoint))
             and not (tankDriver and Points.Secured(orderedPoint, team) and not Points.Threatened(orderedPoint, team))
-        if not Points.Secured(current, team) then
-            -- Irregular zones can extend well past the estimated radius.
+        if not Points.Secured(current, team) or current.contested then
+            -- Irregular zones can extend well past the estimated radius; check IsInside before fast-pivoting away.
             if not onPoint and not orderedAway and Points.IsInside(current, bot.player) then
-                Stats.Add("flagCaptureEdgeTicks")
+                if not Points.Secured(current, team) then
+                    Stats.Add("flagCaptureEdgeTicks")
+                end
                 onPoint = true
             end
+        end
+        -- Combined-arms fast pivot: if the director shifted this bot to a nearby hostile flag with active friendly
+        -- smoke/artillery/V-1 support (or this bot's own squad called it) and it is not actively capturing/defending
+        -- an unsecured or contested old flag, pivot immediately without lingering on a quiet secured flag.
+        local holdOnPoint = onPoint and (not Points.Secured(current, team) or current.contested)
+        if not orderedAway and not holdOnPoint and o.directorKey ~= nil and o.directorKey ~= current.key
+            and tick and tick.reinf and tick.reinf.HasFlagSupport then
+            local dirSupPoint = Points.Get(o.directorKey)
+            if dirSupPoint and Points.IsCapturable(dirSupPoint) and not Points.IsBase(dirSupPoint)
+                and (not Points.Secured(dirSupPoint, team) or dirSupPoint.contested) then
+                local hasSup, isCallerSq = tick.reinf.HasFlagSupport(team, o.directorKey, bot.player.squadId)
+                if hasSup and (isCallerSq or flat(dirSupPoint.position, feet) <= REINF_FAST_PIVOT_DIST) then
+                    orderedAway = true
+                    flag.timer = 0
+                end
+            end
+        end
+        if not Points.Secured(current, team) then
             -- Still capturing (or contested): stay on it until it is fully ours, whatever the timer says (unless a new squad order arrived).
             if not orderedAway and (onPoint or pendingApproach or flag.timer > 0) then
                 if onPoint then
@@ -5669,6 +5718,13 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
             flag.outsideProbeStartedAt = Clock.now
             flag.outsideProbeTickAt = Clock.now
             flag.outsideProbeDispatched = false
+        elseif flag.reinfStaging == p.key or flag.reinfRetreating then
+            -- Pause the probe timeout while staging at or retreating from a reinforcement perimeter so
+            -- NavigateTo skips do not falsely expire and ban valid capture targets.
+            local lastProbeTick = flag.outsideProbeTickAt or 0.0
+            local pauseStep = lastProbeTick > 0.0 and math.max(0.0, Clock.now - lastProbeTick) or deltaTime
+            flag.outsideProbeStartedAt = flag.outsideProbeStartedAt + pauseStep
+            flag.outsideProbeTickAt = Clock.now
         else
             local lastProbeTick = flag.outsideProbeTickAt or 0.0
             if lastProbeTick > 0.0 then
@@ -5679,7 +5735,8 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
             end
             flag.outsideProbeTickAt = Clock.now
         end
-        if (Clock.now - flag.outsideProbeStartedAt) >= OUTSIDE_PROBE.TIMEOUT then
+        if flag.reinfStaging ~= p.key and not flag.reinfRetreating
+            and (Clock.now - flag.outsideProbeStartedAt) >= OUTSIDE_PROBE.TIMEOUT then
             if not restoreOutsideRoofProbe(bot, flag, team, teamRoofBadY, true, feet) then
                 flag.goal = nil
                 enterNoGoalFallback(p, flag, feet, radius, team, inside, inWater, true, false)
@@ -5768,6 +5825,190 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
                 fc.at = Clock.now
             end
         end
+    end
+    -- Combined-arms squad support signal (smoke barrage / sector artillery / V-1 crater surge):
+    -- accessed through `tick.reinf` so Conquest adds zero module-level LuaJIT upvalues.
+    local reinfPush = (tick and tick.reinf and tick.reinf.PushSignal)
+        and tick.reinf.PushSignal(bot, feet, p.key) or nil
+
+    -- V-1 incoming staging or artillery/V-1 caller self-safety runs before goal-less early returns,
+    -- shouldSupport, and flank logic so holds or approach paths never trap a caller inside its own blast.
+    local retreatOwner = flag.reinfRetreatOwner or "reinfRetreat"
+    if reinfPush and reinfPush.stageRing ~= nil and reinfPush.target ~= nil and not inWater
+        and (reinfPush.isCaller or not inside) then
+        local targetDist = flat(reinfPush.target, feet)
+        local safeDist = reinfPush.stageRing + reinfPush.retreatMargin
+        local retreatExitDist = reinfPush.stageRing + reinfPush.retreatExitPad
+        local needRetreat = reinfPush.isCaller and reinfPush.retreatDist ~= nil
+            and (targetDist < reinfPush.retreatDist or (flag.reinfRetreating and targetDist < retreatExitDist))
+        if needRetreat then
+            flag.reinfStaging = nil
+            flag.reinfRetreating = true
+            flag.supportReadySince = nil
+            flag.supportReadyTickAt = 0.0
+            if flag.supportFor ~= nil then
+                flag.supportFor = nil
+                if bot.nav ~= nil and bot.nav.goalOwner == flag.supportOwner and Navigator.ResetTask then
+                    Navigator.ResetTask(bot, nil)
+                end
+            end
+            local tol = reinfPush.retreatTol
+            local spot = flag.reinfRetreatSpot
+            local sameTarget = flag.reinfRetreatTargetX ~= nil and flag.reinfRetreatTargetZ ~= nil
+                and math.abs(flag.reinfRetreatTargetX - reinfPush.target.x) <= tol
+                and math.abs(flag.reinfRetreatTargetZ - reinfPush.target.z) <= tol
+            local nav = bot.nav
+            if sameTarget and spot ~= nil and nav ~= nil and nav.goalOwner == retreatOwner then
+                local navFailed = nav.failed or 0
+                local failBase = flag.reinfRetreatFailBase or 0
+                if navFailed < failBase then
+                    flag.reinfRetreatFailBase = navFailed
+                    failBase = navFailed
+                end
+                if nav.stuck or navFailed > failBase then
+                    flag.reinfRetreatNeedsRepick = true
+                end
+            end
+            local wantRepick = (not sameTarget)
+                or (Clock.now >= (flag.reinfRetreatPickAt or 0.0)
+                    and (spot == nil or flag.reinfRetreatNeedsRepick or flat(spot, feet) < tol))
+            if wantRepick then
+                local RETREAT_FAN_DIRS = 5 -- outward/lateral bearings (0, +/-45, +/-90 deg)
+                local RETREAT_FAN_OCTANTS = 8 -- 45 deg angular step denominator
+                local RETREAT_MIN_TARGET_DIST = 0.1 -- m; fallback to facing vector when standing on ground zero
+                local stalledAtCloseSpot = sameTarget and spot ~= nil
+                    and targetDist < (flag.reinfRetreatStartDist or 0.0) + reinfPush.retreatMinGain
+                local failedPrev = sameTarget and spot ~= nil and (flag.reinfRetreatNeedsRepick or stalledAtCloseSpot)
+                local skipStep = failedPrev and flag.reinfRetreatCursor or -1
+                local startCursor = failedPrev and (((flag.reinfRetreatCursor or 0) + 1) % RETREAT_FAN_DIRS) or 0
+                if Navigator.ResetTask then
+                    Navigator.ResetTask(bot, retreatOwner)
+                end
+                flag.reinfRetreatPickAt = Clock.now + reinfPush.retreatCooldown
+                flag.reinfRetreatNeedsRepick = false
+                flag.reinfRetreatStartDist = targetDist
+                flag.reinfRetreatFailBase = (nav ~= nil and nav.goalOwner == retreatOwner) and (nav.failed or 0) or 0
+                local dx = feet.x - reinfPush.target.x
+                local dz = feet.z - reinfPush.target.z
+                local rx, rz
+                if targetDist > RETREAT_MIN_TARGET_DIST then
+                    rx, rz = dx / targetDist, dz / targetDist
+                else
+                    local fwd = transform.forward
+                    local fx, fz = -(fwd and fwd.x or 0.0), -(fwd and fwd.z or 1.0)
+                    local fl = math.sqrt(fx * fx + fz * fz)
+                    if fl > 1e-3 then
+                        rx, rz = fx / fl, fz / fl
+                    else
+                        rx, rz = 0.0, -1.0
+                    end
+                end
+                local bestSpot, bestDist, chosenStep = nil, targetDist + reinfPush.retreatMinGain, nil
+                local nearSpot, nearDist, nearStep = nil, targetDist + reinfPush.retreatMinGain, nil
+                local navAvail = NavMesh and NavMesh.IsAvailable and NavMesh:IsAvailable() and NavMesh.Snap
+                local fanStep = TWO_PI / RETREAT_FAN_OCTANTS
+                for offset = 0, RETREAT_FAN_DIRS - 1 do
+                    local step = (startCursor + offset) % RETREAT_FAN_DIRS
+                    if step ~= skipStep then
+                        local sign = (step % 2 == 1) and 1 or -1
+                        local mult = math.floor((step + 1) / 2)
+                        local ang = step == 0 and 0.0 or (sign * mult * fanStep)
+                        local c, s = math.cos(ang), math.sin(ang)
+                        local bx, bz = rx * c - rz * s, rx * s + rz * c
+                        local raw = vector.create(reinfPush.target.x + bx * safeDist, feet.y, reinfPush.target.z + bz * safeDist)
+                        if not outsideArea(raw, team) then
+                            local cand = raw
+                            if navAvail then
+                                cand = NavMesh:Snap(raw)
+                            end
+                            if cand and not outsideArea(cand, team) and not (Water.IsDeep and Water.IsDeep(cand)) then
+                                local cd = flat(cand, reinfPush.target)
+                                if flat(cand, feet) >= tol then
+                                    if cd >= safeDist - tol then
+                                        bestSpot = cand
+                                        chosenStep = step
+                                        break
+                                    elseif cd > bestDist then
+                                        bestDist = cd
+                                        bestSpot = cand
+                                        chosenStep = step
+                                    end
+                                elseif cd > nearDist then
+                                    nearDist = cd
+                                    nearSpot = cand
+                                    nearStep = step
+                                end
+                            end
+                        end
+                    end
+                end
+                spot = bestSpot or nearSpot
+                flag.reinfRetreatSpot = spot
+                flag.reinfRetreatCursor = chosenStep or nearStep or startCursor
+                flag.reinfRetreatTargetX = reinfPush.target.x
+                flag.reinfRetreatTargetZ = reinfPush.target.z
+            end
+            bot.objective.activity = string.format("clearing %s blast on %s (%.0f m)", tostring(reinfPush.role), p.name, targetDist)
+            Stats.Add("reinfStageHoldTicks")
+            if spot then
+                Navigator.NavigateTo(bot, transform, spot, deltaTime, true, true, retreatOwner)
+            else
+                Steering.Face(bot, transform, reinfPush.target.x - feet.x, reinfPush.target.z - feet.z, deltaTime)
+            end
+            return
+        end
+        local exitedRetreat = flag.reinfRetreating == true
+        if exitedRetreat and bot.nav ~= nil and bot.nav.goalOwner == retreatOwner and Navigator.ResetTask then
+            Navigator.ResetTask(bot, nil)
+        end
+        flag.reinfRetreating = nil
+        flag.reinfRetreatSpot = nil
+        flag.reinfRetreatTargetX = nil
+        flag.reinfRetreatTargetZ = nil
+        flag.reinfRetreatPickAt = 0.0
+        flag.reinfRetreatCursor = 0
+        flag.reinfRetreatStartDist = 0.0
+        flag.reinfRetreatFailBase = 0
+        flag.reinfRetreatNeedsRepick = false
+        local holdLimit = (flag.reinfStaging == p.key or exitedRetreat)
+            and (reinfPush.stageRing + reinfPush.stageHyst) or reinfPush.stageRing
+        local dest = flag.goal or p.position
+        local approachingBlast = dest == nil
+        if not approachingBlast then
+            local dxD, dzD = dest.x - feet.x, dest.z - feet.z
+            local dxT, dzT = reinfPush.target.x - feet.x, reinfPush.target.z - feet.z
+            approachingBlast = flat(dest, reinfPush.target) <= holdLimit or (dxD * dxT + dzD * dzT) > 0.0
+        end
+        if targetDist <= holdLimit and approachingBlast then
+            flag.reinfStaging = p.key
+            flag.supportReadySince = nil
+            flag.supportReadyTickAt = 0.0
+            if flag.supportFor ~= nil then
+                flag.supportFor = nil
+                if bot.nav ~= nil and bot.nav.goalOwner == flag.supportOwner and Navigator.ResetTask then
+                    Navigator.ResetTask(bot, nil)
+                end
+            end
+            bot.objective.activity = string.format("staging for %s on %s (%.0f m)", tostring(reinfPush.role), p.name, targetDist)
+            Steering.Face(bot, transform, reinfPush.target.x - feet.x, reinfPush.target.z - feet.z, deltaTime)
+            Stats.Add("reinfStageHoldTicks")
+            return
+        end
+        flag.reinfStaging = nil
+    else
+        if flag.reinfRetreating and bot.nav ~= nil and bot.nav.goalOwner == retreatOwner and Navigator.ResetTask then
+            Navigator.ResetTask(bot, nil)
+        end
+        flag.reinfStaging = nil
+        flag.reinfRetreating = nil
+        flag.reinfRetreatSpot = nil
+        flag.reinfRetreatTargetX = nil
+        flag.reinfRetreatTargetZ = nil
+        flag.reinfRetreatPickAt = 0.0
+        flag.reinfRetreatCursor = 0
+        flag.reinfRetreatStartDist = 0.0
+        flag.reinfRetreatFailBase = 0
+        flag.reinfRetreatNeedsRepick = false
     end
     local goal = flag.goal
     if not goal then
@@ -5860,6 +6101,10 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
     if not inWater and not inside and not Points.Secured(p, team) then
         supportMates = tick.insideByTeam[p.key] and tick.insideByTeam[p.key][team] or 0
         shouldSupport = supportMates >= p.maxCapture and centreDistance < radius * 1.8
+        if shouldSupport and reinfPush and reinfPush.bypassSupportHold then
+            shouldSupport = false
+            Stats.Add("reinfSurgeSupportBypass")
+        end
     end
     if shouldSupport then
         local enteringSupport = flag.supportFor ~= p.key
@@ -6525,9 +6770,19 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
         flag.flankLastWetAt = nil
         flag.flankDryUntil = 0.0
     end
+    local reinfSurge = reinfPush ~= nil and reinfPush.surge == true
     local wantFlankCheck = not inWater and flag.flankFor ~= p.key
+    if reinfSurge then
+        wantFlankCheck = false
+        if flag.flankActive then
+            flag.flankActive = false
+            flag.flankPoint = nil
+            Stats.Add("reinfSurgeFlankBypass")
+        end
+    end
     local liveP, liveC, liveT, liveK = nil, nil, nil, nil
-    if not inWater and not wantFlankCheck and not flag.flankActive and not flag.flankDone and centreDistance > FLANK_LIVE_MIN_DIST
+    if not inWater and not wantFlankCheck and not reinfSurge
+        and not flag.flankActive and not flag.flankDone and centreDistance > FLANK_LIVE_MIN_DIST
         and Clock.now >= (flag.recheckFlankAt or 0) and LocalNav.CorridorPressure then
         flag.recheckFlankAt = Clock.now + FLANK_RECHECK_PERIOD
         liveP, liveC, liveT, liveK = LocalNav.CorridorPressure(team, feet.x, feet.z, p.position.x, p.position.z, bot)
@@ -6715,8 +6970,14 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
     local lockedSlopeGoal = inside and flag.slopePatrolGoal ~= nil and goal == flag.slopePatrolGoal
     if inWater or (not sameLevel and not inside) or ((sameLevel or lockedSlopeGoal) and not arrived) then
         flag.holdTimer = 0
-        bot.objective.activity = string.format("%s %s (%.0f m)", Points.Secured(p, team) and "to defend" or "to capture", p.name, centreDistance)
-        -- Sprint on the way in; walk while moving round inside the zone.
+        if reinfSurge then
+            bot.objective.activity = string.format("%s surge %s (%.0f m)", tostring(reinfPush.surgeRole), p.name, centreDistance)
+            Stats.Add("reinfSurgeTicks")
+        else
+            bot.objective.activity = string.format("%s %s (%.0f m)", Points.Secured(p, team) and "to defend" or "to capture", p.name, centreDistance)
+        end
+        -- Sprint on the way in (or straight into the zone during a combined-arms smoke/artillery/V-1 surge);
+        -- walk while moving round inside the zone otherwise.
         local nav = bot.nav
         local isStaging = stagingLink or (flag.outsideProbeStageEntry ~= nil and flag.outsideProbeStageEntry == goal)
         if nav and (flag.disconnectedGoal == goal or crossingLink or isStaging) then
@@ -6729,7 +6990,7 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
             flag.captureProgressFor = p.key
             flag.captureProgressAt = Clock.now
         end
-        Navigator.NavigateTo(bot, transform, goal, deltaTime, centreDistance > radius, false, flag)
+        Navigator.NavigateTo(bot, transform, goal, deltaTime, reinfSurge or centreDistance > radius, false, flag)
         if flag.disconnectedGoal == goal and flag.outsideProbeStartedAt ~= nil then
             flag.outsideProbeDispatched = true
         end

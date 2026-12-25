@@ -55,6 +55,7 @@ local SIDE_FEET_MOVE_DIST = 3.0 -- m horizontal bot move that resets an in-progr
 local MAX_SIDE_DEFERS = 3     -- consecutive 0-probe deferrals before advancing a blocked side shift
 local STALL_TIME = 20.0       -- a station a builder is on that gains nothing this long is skipped
 local SKIP_TIME = 60.0
+local UNREACHED_SKIP_FAILS = 2 -- consecutive non-progress failures across bots before team-wide SKIP_TIME backoff
 local BUILD_IGNORE_RANGE = 40.0 -- an enemy in view nearer than this: the builder stops to fight
 local GLANCE_EVERY = 6.0
 local GLANCE_TIME = 1.0
@@ -614,10 +615,39 @@ local function noteProgress(piece)
             builtOn = p and p.builtOn,
             builderId = p and p.builderId,
             skipUntil = p and p.skipUntil or 0,
+            unreachedFails = 0,
         }
     elseif health < p.health - 0.01 then
         p.health = health
     end
+end
+
+local function noteUnreachedFail(pieceId, now, entity, builderId)
+    if pieceId == nil then
+        return false
+    end
+    local p = progress[pieceId]
+    if not p then
+        p = {
+            health = entity and entity.currentHealth or 0,
+            at = now,
+            skipUntil = 0,
+            unreachedFails = 0,
+        }
+        progress[pieceId] = p
+    end
+    if builderId ~= nil and p.builderId == builderId then
+        p.builtOn = nil
+        p.builderId = nil
+    end
+    p.unreachedFails = (p.unreachedFails or 0) + 1
+    if p.unreachedFails >= UNREACHED_SKIP_FAILS then
+        p.skipUntil = now + SKIP_TIME
+        p.unreachedFails = 0
+        Stats.Add("fortifySkipped")
+        return true
+    end
+    return false
 end
 
 -- Not skipped, and - once a builder was on it - it gained something in STALL_TIME (else skipped for SKIP_TIME).
@@ -635,7 +665,7 @@ local function buildableNow(s)
         return false
     end
     if p and p.builtOn and Clock.now - math.max(p.at, p.builtOn) > STALL_TIME then
-        p.skipUntil, p.builtOn, p.builderId = Clock.now + SKIP_TIME, nil, nil
+        p.skipUntil, p.builtOn, p.builderId, p.unreachedFails = Clock.now + SKIP_TIME, nil, nil, 0
         Stats.Add("fortifySkipped")
         Log.Limited("fortify skip", string.format("fortify: %s %d by flag %s gained nothing in %.0f s at %.0f/%.0f - left for %.0f s",
             s.category, id, tostring(Points.Get(s.key) and Points.Get(s.key).name), STALL_TIME, piece.currentHealth or 0,
@@ -657,7 +687,8 @@ local function stationsFor(team)
         local flagOk = flagEligible[s.key]
         if flagOk == nil then
             local p = Points.Get(s.key)
-            flagOk = p ~= nil and Points.Secured(p, team) and (Points.IsCapturable(p) or Points.IsStaging(p))
+            flagOk = p ~= nil and Points.Secured(p, team) and not p.contested
+                and (Points.IsCapturable(p) or Points.IsStaging(p))
                 and p.position ~= nil and not Game:IsOutsideCombatArea(p.position, team)
             flagEligible[s.key] = flagOk
         end
@@ -844,13 +875,13 @@ local function assign(alive, botsById)
                         local timeout = old.reached and JOB_TIMEOUT or (old.reachTimeout or UNREACHED_JOB_TIMEOUT)
                         if not old.gainAt and now - old.since > timeout then
                             -- No build hit yet (stuck or busy): someone else; bar this bot from that spot for RELEASE_TIME.
+                            -- After 2 consecutive non-progress timeouts on the same piece across bots, back off team-wide
+                            -- for SKIP_TIME so unreachable supply stations do not drain defenders one after another.
                             barJob(entry.id, s)
                             stationDemote[oldId] = now
                             demotedAny = true
-                            local p = progress[oldId]
-                            if p and p.builderId == entry.id then
-                                p.builtOn = nil
-                                p.builderId = nil
+                            if noteUnreachedFail(oldId, now, s.entity, entry.id) then
+                                stationAssigned[oldId] = true
                             end
                             Stats.Add("fortifyJobTimeouts")
                             Log.Limited("fortify timeout", string.format("fortify: %s's job at the %s by flag %s: no build hit in %.0f s - released",
@@ -1368,12 +1399,13 @@ function Fortify.Move(bot, transform, deltaTime)
         return false
     end
     local o = bot.objective
-    if o and (o.escort ~= nil or o.retreating) then
+    local stationPoint = Points.Get(job.station.key)
+    if (o and (o.escort ~= nil or o.retreating)) or (stationPoint and stationPoint.contested) then
         jobs[bot.player.id] = nil
         Build.Stop(bot)
         return false
     end
-    local flagName = tostring(Points.Get(job.station.key) and Points.Get(job.station.key).name)
+    local flagName = tostring(stationPoint and stationPoint.name)
     o.why = string.format("build the %s by flag %s", job.station.category, flagName)
     local feet = transform.trans
     local pieceId = piece.uniqueId
@@ -1489,6 +1521,7 @@ function Fortify.Move(bot, transform, deltaTime)
                     released[bot.player.id] = released[bot.player.id] or {}
                     released[bot.player.id][pieceId] = Clock.now + RELEASE_TIME
                     stationDemote[pieceId] = Clock.now
+                    noteUnreachedFail(pieceId, Clock.now, piece, bot.player.id)
                 end
                 jobs[bot.player.id] = nil
                 Build.Stop(bot)
@@ -1504,6 +1537,7 @@ function Fortify.Move(bot, transform, deltaTime)
             barJob(bot.player.id, job.station)
             if pieceId ~= nil then
                 stationDemote[pieceId] = Clock.now
+                noteUnreachedFail(pieceId, Clock.now, piece, bot.player.id)
             end
             jobs[bot.player.id] = nil
             Build.Stop(bot)
@@ -1554,6 +1588,9 @@ function Fortify.Move(bot, transform, deltaTime)
         if job.lastHealth ~= nil and health > job.lastHealth + 0.01 then
             job.gainAt = Clock.now
             job.sideAt = Clock.now
+            if p then
+                p.unreachedFails = 0
+            end
         end
         job.lastHealth = health
         -- No gain for 5 s: log what is on the eye line to the station (only see-through hits pass). Once per job.
@@ -1592,6 +1629,9 @@ function Fortify.Move(bot, transform, deltaTime)
         if id ~= nil then
             stationDemote[id] = nil
             assignEyeSweep[id] = nil
+            if p then
+                p.unreachedFails = 0
+            end
         end
         jobs[bot.player.id] = nil
         return false
@@ -1606,6 +1646,10 @@ function Fortify.Commit(bot, transform, enemy)
         return false
     end
     local job = jobs[bot.player.id]
+    local stationPoint = job and job.station and Points.Get(job.station.key) or nil
+    if stationPoint and stationPoint.contested then
+        return false
+    end
     local target = job and (job.stand or job.at)
     if not target or flat(transform.trans, target) > 4.0 or math.abs(transform.trans.y - target.y) > 2.0
         or (bot.combat.attackerTimer or 0) > 0 then
