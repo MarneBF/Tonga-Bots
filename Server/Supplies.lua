@@ -41,6 +41,7 @@ function Supplies.Reset(bot)
         timer = 0.0,
         point = nil,
         targetId = nil,         -- a pouch's receiver (followed until the throw)
+        seekTargetId = nil,     -- nearest ammo supplier id currently followed by SeekAmmo
         fired = false,
         firedAt = 0.0,
         pressedGadget = false,
@@ -279,10 +280,20 @@ end
 -- Bots with an ammo pouch / crate available, for low-ammo teammates to walk to (stale after 3 s).
 -- player id -> { team, position, at }.
 local suppliers = {}
+local selfPose = { feet = nil, fwdX = 0.0, fwdZ = 0.0, eyeHeight = 1.6 } -- reused per-tick scratch pose table
 local SUPPLIER_STALE = 3.0
+local SEEK_AMMO_RANGE = 80.0
+local SEEK_AMMO_ARRIVE_DIST = 4.0
+local SEEK_AMMO_LEAVE_DIST = 6.5 -- m hysteresis exit radius after arriving beside a supplier
+local SEEK_AMMO_ARRIVE_HOLD = 3.0 -- s pause before re-entering SeekAmmo on the same supplier after arrival
+local SUPPLIER_READY_LEAD = 1.5 -- s cooldown lead allowed when registering an ammo supplier
+local SUPPLIER_SWITCH_MARGIN = 3.0 -- m decisively closer required to switch away from a valid sticky ammo supplier
+local SUPPLIER_FLOOR_DY = 1.85 -- m vertical band treated as same floor for sticky ammo supplier hysteresis
+local SUPPLIER_FLOOR_COST = 3.0 -- m horizontal penalty per m of elevation gap for off-floor ammo suppliers
 
 function Supplies.OnLevelLoaded()
     suppliers = {}
+    selfPose.feet = nil
 end
 
 -- Did the crate go down: the game's slot count.
@@ -296,34 +307,92 @@ local function probeCrate(bot, soldier)
         tostring(s.countBefore), after))
 end
 
--- The nearest friendly ammo supplier within `range` of the bot (not itself): its position, the distance and its
--- player id, or nil.
-function Supplies.NearestSupplier(bot, feet, range)
+-- Picks the best reachable friendly ammo supplier for SeekAmmo / NearestSupplier, skipping unreachable targets.
+-- When `stopOnArrive == true` (SeekAmmo), same-floor suppliers within SEEK_AMMO_ARRIVE_DIST return nil with arrived=true;
+-- when `stopOnArrive == false` (Combat NearestSupplier), same-floor close suppliers remain returned so low-ammo fighters
+-- stay beside the supplier instead of oscillating across the 4 m boundary.
+local function findSeekSupplier(bot, feet, range, stopOnArrive)
     local myId, team = bot.player.id, bot.player.teamId
-    local best, bestDistance, bestId = nil, range, nil
+    local now = Clock.now
+    local best, bestDistance, bestScore, bestId, bestSameFloor = nil, range, math.huge, nil, false
     for id, supplier in pairs(suppliers) do
-        if id ~= myId and supplier.team == team and Clock.now - supplier.at <= SUPPLIER_STALE then
-            local d = math.sqrt((supplier.position.x - feet.x) ^ 2 + (supplier.position.z - feet.z) ^ 2)
-            if d < bestDistance then
-                best, bestDistance, bestId = supplier.position, d, id
+        if id ~= myId and supplier.team == team and now - supplier.at <= SUPPLIER_STALE then
+            local pos = supplier.position
+            local dx = pos.x - feet.x
+            local dz = pos.z - feet.z
+            local d = math.sqrt(dx * dx + dz * dz)
+            if d < range then
+                local dy = math.abs(pos.y - feet.y)
+                local sameFloor = dy <= SUPPLIER_FLOOR_DY
+                if not BadGoals.TargetUnreachable(bot, pos) then
+                    if stopOnArrive ~= false and sameFloor and d <= SEEK_AMMO_ARRIVE_DIST then
+                        return nil, d, id, true, true
+                    end
+                    local score = d + (sameFloor and 0.0 or dy * SUPPLIER_FLOOR_COST)
+                    if score < bestScore then
+                        best, bestDistance, bestScore, bestId, bestSameFloor = pos, d, score, id, sameFloor
+                    end
+                end
             end
         end
     end
+    return best, bestDistance, bestId, false, bestSameFloor
+end
+
+-- The best reachable friendly ammo supplier within `range` of the bot (not itself):
+-- its position, the horizontal distance and its player id, or nil.
+function Supplies.NearestSupplier(bot, feet, range)
+    local best, bestDistance, bestId = findSeekSupplier(bot, feet, range, false)
     return best, bestDistance, bestId
 end
 
 -- Low on ammo and nothing to shoot: to the nearest friendly ammo supplier within 80 m, sprinting, while it is more than
--- 4 m away and its paths reach it; else on with the objective. True while it walks there.
+-- 4 m away (or on a different floor) and its paths reach it; else on with the objective. True while it walks there.
 function Supplies.SeekAmmo(bot, _, transform, deltaTime)
     local combat = bot.combat
     if not combat.lowAmmo then
         bot.supplies.loggedSeek = false
+        bot.supplies.seekTargetId = nil
+        bot.supplies.seekArrivedId = nil
+        bot.supplies.seekArrivedAt = nil
         return false
     end
     local feet = transform.trans
-    local position, bestDistance, bestId = Supplies.NearestSupplier(bot, feet, 80.0)
-    if not position then
+    local position, bestDistance, bestId, arrived, bestSameFloor = findSeekSupplier(bot, feet, SEEK_AMMO_RANGE)
+    if arrived then
+        bot.supplies.seekTargetId = nil
+        bot.supplies.seekArrivedId = bestId
+        bot.supplies.seekArrivedAt = Clock.now
         return false
+    end
+    if not position then
+        bot.supplies.seekTargetId = nil
+        return false
+    end
+    if bot.supplies.seekArrivedId == bestId and bestSameFloor and bestDistance <= SEEK_AMMO_LEAVE_DIST
+        and bot.supplies.seekArrivedAt ~= nil and (Clock.now - bot.supplies.seekArrivedAt) < SEEK_AMMO_ARRIVE_HOLD then
+        bot.supplies.seekTargetId = nil
+        return false
+    end
+    -- Sticky supplier hysteresis: keep the current living, reachable, same-band supplier unless another reachable
+    -- supplier is decisively closer by SUPPLIER_SWITCH_MARGIN so side-by-side suppliers do not oscillate targets.
+    local currentId = bot.supplies.seekTargetId
+    if currentId and currentId ~= bestId then
+        local cur = suppliers[currentId]
+        if cur and currentId ~= bot.player.id and cur.team == bot.player.teamId
+            and Clock.now - cur.at <= SUPPLIER_STALE then
+            local curDist = math.sqrt((cur.position.x - feet.x) ^ 2 + (cur.position.z - feet.z) ^ 2)
+            local curDy = math.abs(cur.position.y - feet.y)
+            local curSameFloor = curDy <= SUPPLIER_FLOOR_DY
+            local sameBand = curSameFloor or not bestSameFloor
+            local curScore = curDist + (curSameFloor and 0.0 or curDy * SUPPLIER_FLOOR_COST)
+            local bestScore = bestDistance + (bestSameFloor and 0.0 or math.abs(position.y - feet.y) * SUPPLIER_FLOOR_COST)
+            if curDist <= SEEK_AMMO_RANGE and (curDist > SEEK_AMMO_ARRIVE_DIST or not curSameFloor) and sameBand
+                and not BadGoals.TargetUnreachable(bot, cur.position)
+                and curScore - bestScore < SUPPLIER_SWITCH_MARGIN then
+                position, bestDistance, bestId = cur.position, curDist, currentId
+            end
+        end
     end
     if not bot.supplies.loggedSeek then
         bot.supplies.loggedSeek = true
@@ -331,12 +400,9 @@ function Supplies.SeekAmmo(bot, _, transform, deltaTime)
         Log.Limited("ammo seek", string.format("%s low on ammo (%d of %d primary rounds) - going to bot #%s for ammo, %.0f m away", bot.name,
             combat.primaryRounds, combat.primaryRoundsMax, tostring(bestId), bestDistance))
     end
-    -- (Not to a supplier standing where this bot's paths just failed - in the canal, on a roof.)
-    if bestDistance > 4 and not BadGoals.TargetUnreachable(bot, position) then
-        Navigator.NavigateTo(bot, transform, position, deltaTime, true, true)
-        return true
-    end
-    return false
+    bot.supplies.seekTargetId = bestId
+    Navigator.NavigateTo(bot, transform, position, deltaTime, true, true, "supplies")
+    return true
 end
 
 -- Each tick (Bot:Update, after combat): timers, a running action, and a new one when there is something to do.
@@ -355,7 +421,10 @@ function Supplies.Update(bot, soldier, transform, alive, fighting, deltaTime)
         return false
     end
     local feet = transform.trans
-    local me = { feet = feet, fwdX = fwdX, fwdZ = fwdZ, eyeHeight = 1.6 } -- (fixed standing eye height)
+    selfPose.feet = feet
+    selfPose.fwdX = fwdX
+    selfPose.fwdZ = fwdZ
+    local me = selfPose
     local combat = bot.combat
 
     if s.action then
@@ -405,9 +474,11 @@ function Supplies.Update(bot, soldier, transform, alive, fighting, deltaTime)
     local isPouch = kind == "medPouch" or kind == "ammoPouch"
     -- Pouches recharge with no count to read (-1 accepted); a crate needs one left.
     local available = isPouch and charges ~= 0 or charges > 0
-    -- An ammo supplier with one available: teammates low on ammo come to it (Supplies.SeekAmmo).
+    -- An ammo supplier with one available and ready (or nearly ready): teammates low on ammo come to it (Supplies.SeekAmmo).
     if kind == "ammoPouch" or kind == "ammoCrate" then
-        suppliers[bot.player.id] = available and { team = bot.player.teamId, position = feet, at = Clock.now } or nil
+        local cd = kind == "ammoPouch" and s.supplyCooldown or s.crateCooldown
+        local ready = available and cd <= SUPPLIER_READY_LEAD
+        suppliers[bot.player.id] = ready and { team = bot.player.teamId, position = feet, at = Clock.now } or nil
     end
     local ahead = feet + vector.create(fwdX * 1.5, 0, fwdZ * 1.5)
 

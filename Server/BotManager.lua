@@ -1001,6 +1001,7 @@ function BotManager.OnEngineUpdate(deltaTime)
             if bot.wasDown then
                 bot.wasDown = false
                 bot.reviveStandWindow = 10.0 -- (a squad revive's 6 s + 4 s - Bot:ApplyPose stands it up)
+                bot:OnRevived()
             end
             bot.downTime = 0.0
             bot.heldForReviver = false

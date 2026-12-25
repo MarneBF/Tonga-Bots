@@ -19,7 +19,7 @@ local VEHICLE_DRAW_TIMEOUT = 4.0 -- s to wait for the repair tool to reach TOOL_
 local VEHICLE_STALL_TIMEOUT = 6.0 -- s with tool in hand and no health climb before reporting a stall
 local VEHICLE_SESSION_GAP = 0.5 -- s without stepping before treating bot.build as a fresh repair session
 
-local vehicleAimMe = { feet = nil, eyeHeight = 0, fwdX = 0, fwdZ = 0 }
+local aimMe = { feet = nil, eyeHeight = 0, fwdX = 0, fwdZ = 0 }
 
 -- The bot's tool is out for a build (Combat's weapon keeper leaves it in hand).
 function Build.Busy(bot)
@@ -64,15 +64,21 @@ function Build.Step(bot, soldier, transform, piece, deltaTime)
     end
     -- Face the piece at the current aim height (Aiming.Watch aims at standing chest height over the point given).
     local forward = transform.forward
-    local me = { feet = feet, eyeHeight = Perception.EyeHeight(0), fwdX = forward.x, fwdZ = forward.z }
+    aimMe.feet = feet
+    aimMe.eyeHeight = Perception.EyeHeight(0)
+    aimMe.fwdX = forward.x
+    aimMe.fwdZ = forward.z
     local height = AIM_HEIGHTS[b.aim]
-    Aiming.Watch(bot, me, base + vector.create(0, height - Perception.ChestHeight(0), 0), deltaTime)
+    Aiming.Watch(bot, aimMe, base + vector.create(0, height - Perception.ChestHeight(0), 0), deltaTime)
     if slot ~= TOOL_SLOT then
         b.inHandAt = nil
         bot.action.toolbox = math.fmod(Clock.now - b.started, DRAW_TAP_EVERY) < 0.15
         return "drawing"
     end
-    b.inHandAt = b.inHandAt or Clock.now
+    if not b.inHandAt then
+        b.inHandAt = Clock.now
+        b.aimAt = Clock.now
+    end
     bot.action.fire = true
     local health = piece.currentHealth or 0
     if health < b.best - 0.01 then
@@ -164,12 +170,12 @@ function Build.StepVehicle(bot, soldier, transform, vehicleEntry, deltaTime)
     local slot = weapons and weapons.currentWeaponSlot
     local feet = transform.trans
     local forward = transform.forward
-    vehicleAimMe.feet = feet
-    vehicleAimMe.eyeHeight = Perception.EyeHeight(0)
-    vehicleAimMe.fwdX = forward.x
-    vehicleAimMe.fwdZ = forward.z
+    aimMe.feet = feet
+    aimMe.eyeHeight = Perception.EyeHeight(0)
+    aimMe.fwdX = forward.x
+    aimMe.fwdZ = forward.z
     local height = VEHICLE_AIM_HEIGHTS[b.aim]
-    Aiming.Watch(bot, vehicleAimMe, base + vector.create(0, height - Perception.ChestHeight(0), 0), deltaTime)
+    Aiming.Watch(bot, aimMe, base + vector.create(0, height - Perception.ChestHeight(0), 0), deltaTime)
     if slot ~= TOOL_SLOT then
         if b.inHandAt then
             b.inHandAt = nil
@@ -239,7 +245,9 @@ local STAND_FAIL_COOLDOWN = 2.0 -- s initial backoff after all 12 stand-spot pro
 local STAND_FAIL_MAX_COOLDOWN = 8.0 -- s max backoff on consecutive stand-spot failures in place
 local STAND_FAIL_MOVE_DIST = 3.0 -- m horizontal bot move that triggers an immediate stand-spot retry
 local STAND_BASE_MOVE_DIST = 0.5 -- m piece base move that invalidates a cached stand-spot failure
-local MAX_STAND_PROBES_PER_TICK = 24 -- max snap/sight probe pairs spent by ResolveStandSpot per tick
+local STAND_BEARING_COUNT = 12 -- bearings swept around a piece when searching for a stand spot
+local STAND_BEARING_STEP = 0.524 -- rad spacing between staggered stand-spot bearings
+local MAX_STAND_PROBES_PER_TICK = 24 -- max snap/sight probe pairs shared by ResolveStandSpot and ProbeStandSpotBudgeted per tick
 
 local scanTickAt = nil
 local scanTickProbes = 0
@@ -247,7 +255,7 @@ local scanTickProbes = 0
 function Build.Reset()
     scanTickAt = nil
     scanTickProbes = 0
-    vehicleAimMe.feet = nil
+    aimMe.feet = nil
 end
 
 -- Whether a builder at `feet` is where it builds a small piece from (flat distance `fromBase`): MIN_DISTANCE to
@@ -291,39 +299,97 @@ function Build.ToolCanBuild(piece, team)
     return not piece.isBuildLocked and (buildTeam == 0 or buildTeam == team)
 end
 
--- Probes up to 12 navmesh spots `distance` m from `base` (starting from the bot's side + `turn`) with a clear eye line.
--- When `maxProbes` is set, stops after that many bearings and reports whether all 12 were checked.
+local function isConfirmedUnreachable(from, to)
+    if not NavMesh or NavMesh.IsReachable == nil then
+        return false
+    end
+    local ok, onMesh = NavMesh:IsReachable(from, to)
+    return onMesh == true and not ok
+end
+
+local function clearResolveProbe(job)
+    job.standProbeIndex = nil
+    job.standProbeAnchor = nil
+    job.standProbePiece = nil
+    job.standProbeDist = nil
+    job.standProbeSoldier = nil
+    job.standProbeBaseX = nil
+    job.standProbeBaseY = nil
+    job.standProbeBaseZ = nil
+    job.standProbeFeetX = nil
+    job.standProbeFeetZ = nil
+end
+
+-- Probes up to STAND_BEARING_COUNT navmesh spots `distance` m from `base` (starting from the bot's side + `turn`, or
+-- from `anchorAngle` when supplied) with a clear eye line. Optional `startIndex` (0-based) resumes a split sweep at
+-- the exact next staggered bearing so partial chunks never repeat or skip bearings. When `maxProbes` is set, stops
+-- after that many bearings and reports whether all bearings through STAND_BEARING_COUNT were checked.
+-- When `requireReachable` is true, skips bearings confirmed unreachable from `feet` within the remaining probe budget.
 -- Returns (spot, probesUsed, exhausted).
-local function probeStandSpot(base, feet, distance, turn, maxProbes)
-    local start = math.atan2(feet.z - base.z, feet.x - base.x) + (turn or 0)
-    local limit = maxProbes and math.min(12, maxProbes) or 12
+local function probeStandSpot(base, feet, distance, turn, maxProbes, requireReachable, startIndex, anchorAngle)
+    local first = startIndex or 0
+    if first < 0 then
+        first = 0
+    end
+    if first >= STAND_BEARING_COUNT then
+        return nil, 0, true
+    end
+    local start = anchorAngle ~= nil and anchorAngle or (math.atan2(feet.z - base.z, feet.x - base.x) + (turn or 0))
+    local count = STAND_BEARING_COUNT - first
+    if maxProbes and maxProbes < count then
+        count = maxProbes
+    end
     local probes = 0
-    for k = 0, limit - 1 do
+    for k = first, first + count - 1 do
         probes += 1
-        local bearing = start + (k % 2 == 0 and 1 or -1) * math.floor((k + 1) / 2) * 0.524
+        local bearing = start + (k % 2 == 0 and 1 or -1) * math.floor((k + 1) / 2) * STAND_BEARING_STEP
         local p = vector.create(base.x + math.cos(bearing) * distance, base.y, base.z + math.sin(bearing) * distance)
         local snapped = NavMesh:Snap(p)
         if snapped and math.abs(snapped.y - base.y) < 2.0 and math.sqrt((snapped.x - p.x) ^ 2 + (snapped.z - p.z) ^ 2) < 0.8
-            and RaycastManager:Raycast(snapped + vector.create(0, 1.6, 0), base + vector.create(0, 0.8, 0), SIGHT_FLAGS, 0.9) == nil then
+            and RaycastManager:Raycast(snapped + vector.create(0, 1.6, 0), base + vector.create(0, 0.8, 0), SIGHT_FLAGS, 0.9) == nil
+            and (not requireReachable or not isConfirmedUnreachable(feet, snapped)) then
             return snapped, probes, true
         end
     end
-    return nil, probes, limit == 12
+    return nil, probes, first + count >= STAND_BEARING_COUNT
 end
 
 -- A navmesh spot `distance` m from the piece's base, on the bot's side first (`turn` rad round from it), with a clear
--- line from the eye to it.
-function Build.StandSpot(base, feet, distance, turn)
-    local spot = probeStandSpot(base, feet, distance, turn)
+-- line from the eye to it. Optional `startIndex` (0-based) and `anchorAngle` resume a sweep at an exact bearing.
+function Build.StandSpot(base, feet, distance, turn, requireReachable, startIndex, anchorAngle)
+    local spot = probeStandSpot(base, feet, distance, turn, nil, requireReachable, startIndex, anchorAngle)
     return spot
+end
+
+-- Shares Build's per-tick probe budget (MAX_STAND_PROBES_PER_TICK) so Fortify assignment screening cannot exceed it.
+-- Optional `maxProbes` caps probes for a single team/slice so one team cannot exhaust the tick budget for the other.
+-- Optional `startIndex` (0-based) and `anchorAngle` resume a split sweep without repeating or skipping bearings.
+-- Returns (spot, probesUsed, exhausted).
+function Build.ProbeStandSpotBudgeted(base, feet, distance, turn, requireReachable, maxProbes, startIndex, anchorAngle)
+    if scanTickAt ~= Clock.now then
+        scanTickAt = Clock.now
+        scanTickProbes = 0
+    end
+    local remaining = MAX_STAND_PROBES_PER_TICK - scanTickProbes
+    if maxProbes and maxProbes < remaining then
+        remaining = maxProbes
+    end
+    if remaining <= 0 then
+        return nil, 0, false
+    end
+    local spot, probes, exhausted = probeStandSpot(
+        base, feet, distance, turn, remaining, requireReachable, startIndex, anchorAngle)
+    scanTickProbes += probes
+    return spot, probes, exhausted
 end
 
 -- Resolves and caches `job.stand` with per-job failure backoff and a shared per-tick probe budget so permanently
 -- blocked pieces do not scan all 12 bearings every tick. Immediately retries on piece/distance/soldier change, base
 -- shift, >= STAND_FAIL_MOVE_DIST bot movement, or backoff expiry. Returns (spot, status) where status is
 -- "ok", "cached", "deferred", or "blocked".
-function Build.ResolveStandSpot(job, pieceKey, base, feet, distance, soldier)
+function Build.ResolveStandSpot(job, pieceKey, base, feet, distance, soldier, requireReachable)
     if job.stand then
+        clearResolveProbe(job)
         return job.stand, "ok"
     end
     local fail = job.standFail
@@ -346,6 +412,16 @@ function Build.ResolveStandSpot(job, pieceKey, base, feet, distance, soldier)
             fail = nil
         end
     end
+    local sameSweep = job.standProbeAnchor ~= nil
+        and job.standProbePiece == pieceKey
+        and job.standProbeDist == distance
+        and job.standProbeSoldier == soldier
+        and (base.x - job.standProbeBaseX) ^ 2 + (base.z - job.standProbeBaseZ) ^ 2 < STAND_BASE_MOVE_DIST * STAND_BASE_MOVE_DIST
+        and math.abs(base.y - job.standProbeBaseY) < STAND_BASE_MOVE_DIST
+        and (feet.x - job.standProbeFeetX) ^ 2 + (feet.z - job.standProbeFeetZ) ^ 2 < STAND_FAIL_MOVE_DIST * STAND_FAIL_MOVE_DIST
+    if not sameSweep then
+        clearResolveProbe(job)
+    end
     if scanTickAt ~= Clock.now then
         scanTickAt = Clock.now
         scanTickProbes = 0
@@ -355,17 +431,31 @@ function Build.ResolveStandSpot(job, pieceKey, base, feet, distance, soldier)
         Stats.Add("buildStandSpotBudgetDefers")
         return nil, "deferred"
     end
-    local spot, probes, exhausted = probeStandSpot(base, feet, distance, nil, remaining)
+    local startIndex = job.standProbeIndex or 0
+    local anchor = job.standProbeAnchor or math.atan2(feet.z - base.z, feet.x - base.x)
+    local spot, probes, exhausted = probeStandSpot(
+        base, feet, distance, nil, remaining, requireReachable, startIndex, anchor)
     scanTickProbes += probes
     if spot then
         job.stand = spot
         job.standFail = nil
+        clearResolveProbe(job)
         return spot, "ok"
     end
     if not exhausted then
+        job.standProbeIndex = startIndex + probes
+        job.standProbeAnchor = anchor
+        job.standProbePiece = pieceKey
+        job.standProbeDist = distance
+        job.standProbeSoldier = soldier
+        job.standProbeBaseX, job.standProbeBaseY, job.standProbeBaseZ = base.x, base.y, base.z
+        if job.standProbeFeetX == nil then
+            job.standProbeFeetX, job.standProbeFeetZ = feet.x, feet.z
+        end
         Stats.Add("buildStandSpotBudgetDefers")
         return nil, "deferred"
     end
+    clearResolveProbe(job)
     local delay = (fail and fail.delay) and math.min(STAND_FAIL_MAX_COOLDOWN, fail.delay * 2.0) or STAND_FAIL_COOLDOWN
     if not fail then
         fail = {}

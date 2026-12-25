@@ -27,6 +27,11 @@ local PUSH_REPATH_PERIOD = 4.0
 local PUSH_FAIL_RETRY = 2.0
 local PUSH_STRAIGHT_COOLDOWN = 0.5
 local PUSH_GOAL_SHIFT = 3.0
+local SIDE_MOVE_TIMEOUT = 4.5 -- s before rotating to the next MCOM side when blocked
+local SIDE_MOVE_SNAP_MAX = 1.2 -- m max horizontal snap drift for MCOM side stand spots
+local SIDE_MOVE_MAX_TARGET_DIST = 1.85 -- m max distance from MCOM for a snapped side stand spot
+local SIDE_MOVE_HOLD_MAX_DIST = 2.0 -- m max distance from MCOM to start holding interact from a side stand
+local SIDE_MOVE_MAX_TRIES = 4 -- max side rotations before resetting side-move state
 
 local OBSTACLE_FLAGS = bit32.bor(RayCastFlags.CheckDetailMesh, RayCastFlags.DontCheckWater, RayCastFlags.DontCheckRagdoll,
     RayCastFlags.DontCheckCharacter, RayCastFlags.DontCheckPhantoms)
@@ -425,7 +430,7 @@ function Rush.Update(bot, transform, deltaTime, alive)
         o.why = (defender and "fall back to" or "move up to") .. " the next sector's objective"
         o.activity = string.format("%s (%.0f m)", o.why, dn)
         if dn > 12 then
-            Navigator.NavigateTo(bot, transform, next, deltaTime, dn > 20)
+            Navigator.NavigateTo(bot, transform, next, deltaTime, dn > 20, false, "rush")
         else
             Steering.Hold(bot) -- there: wait for it to switch on
         end
@@ -455,7 +460,7 @@ function Rush.Update(bot, transform, deltaTime, alive)
             toArmOrDefuse = false
             Stats.Add("mcomYields")
         elseif d < math.min(target.useRadius, 4) and onItsFloor then -- (a claim from 6.5 m made the rest wait on a bot still out of range)
-            claims[target.key] = { playerId = bot.player.id, distance = d, at = Clock.now, holding = state.hold > 0 }
+            claims[target.key] = { playerId = bot.player.id, distance = d, at = Clock.now }
         end
     end
     local outer = not toArmOrDefuse and state.role == 2
@@ -465,7 +470,20 @@ function Rush.Update(bot, transform, deltaTime, alive)
     local useOuter = outer and state.outer ~= nil
     local stand
     if toArmOrDefuse and state.sideActive then
-        stand = vector.create(target.position.x + math.cos(state.side) * 1.4, target.position.y, target.position.z + math.sin(state.side) * 1.4)
+        if state.sideStandFor ~= target.key or state.sideStandBearing ~= state.side or not state.sideStand then
+            local raw = vector.create(target.position.x + math.cos(state.side) * 1.4, target.position.y, target.position.z + math.sin(state.side) * 1.4)
+            local snapped = NavMesh and NavMesh.Snap and NavMesh:Snap(raw + vector.create(0, 1.0, 0)) or nil
+            if snapped and flat(snapped, raw) <= SIDE_MOVE_SNAP_MAX
+                and flat(snapped, target.position) <= SIDE_MOVE_MAX_TARGET_DIST
+                and math.abs(snapped.y - target.position.y) <= 2.0 then
+                state.sideStand = snapped
+            else
+                state.sideStand = raw
+            end
+            state.sideStandFor = target.key
+            state.sideStandBearing = state.side
+        end
+        stand = state.sideStand
     elseif toArmOrDefuse then
         stand = target.position
     elseif useOuter then
@@ -483,6 +501,11 @@ function Rush.Update(bot, transform, deltaTime, alive)
         state.reach = learnedReach[target.key]
             or (airborneDefuse and AIRBORNE_DEFUSE_REACH or math.min(2.5, math.max(1.8, target.useRadius - 1)))
         state.sideActive = false
+        state.sideTries = 0
+        state.sideStartedAt = nil
+        state.sideStand = nil
+        state.sideStandFor = nil
+        state.sideStandBearing = nil
     elseif learnedReach[target.key] then
         state.reach = math.min(state.reach, learnedReach[target.key])
     end
@@ -514,7 +537,20 @@ function Rush.Update(bot, transform, deltaTime, alive)
         inUseRange = d <= (airborneDefuse and 3.0 or 1.8) or RaycastManager:Raycast(eye, point, OBSTACLE_FLAGS, PROBE_REACH) == nil
     end
     if toArmOrDefuse and state.sideActive then
-        inUseRange = flat(stand, feet) <= 0.7 and onItsFloor -- moving round the objective: only once at the new spot
+        inUseRange = flat(stand, feet) <= 0.7 and d <= SIDE_MOVE_HOLD_MAX_DIST and onItsFloor -- moving round the objective: only once at the new spot and in reach
+        if not inUseRange and state.sideStartedAt and Clock.now - state.sideStartedAt >= SIDE_MOVE_TIMEOUT then
+            local tries = (state.sideTries or 0) + 1
+            if tries >= SIDE_MOVE_MAX_TRIES then
+                state.sideActive = false
+                state.sideTries = 0
+                state.sideStartedAt = nil
+                state.sideStand = nil
+            else
+                state.sideTries = tries
+                state.side += 1.5708
+                state.sideStartedAt = Clock.now
+            end
+        end
     end
     -- At the end of a recorded route on the objective's floor: hold from there (up to 4 m); walking on from a route's
     -- end can stall the bot and hand it back to the navmesh.
@@ -556,7 +592,7 @@ function Rush.Update(bot, transform, deltaTime, alive)
             following, joinPoint = Routes.Follow(bot, transform, stand, deltaTime, sprint)
         end
         if not following then
-            Navigator.NavigateTo(bot, transform, joinPoint or stand, deltaTime, sprint)
+            Navigator.NavigateTo(bot, transform, joinPoint or stand, deltaTime, sprint, false, "rush")
         end
         return true
     end
@@ -610,12 +646,24 @@ function Rush.Update(bot, transform, deltaTime, alive)
         learnedReach[target.key] = state.reach
         Stats.Add("mcomCloseIns")
         -- Already as close as it goes: the objective's own model blocks this side. Move 90 degrees round it, 1.4 m out,
-        -- and on round after each further failure.
-        if before <= 1.51 and d <= 2.0 then
-            state.side = state.sideActive and state.side + 1.5708 or math.atan2(feet.z - target.position.z, feet.x - target.position.x) + 1.5708
-            state.sideActive = true
-            Stats.Add("mcomSideMoves")
-            Log.Limited("mcom side", string.format("%s refused at %.1f m - trying another side of the MCOM (bearing %.2f rad)", bot.name, d, state.side))
+        -- and on round after each further failure (capped at SIDE_MOVE_MAX_TRIES so an unreachable side cannot loop).
+        if before <= 1.51 and (d <= 2.0 or state.sideActive == true) then
+            local wasSide = state.sideActive == true
+            local tries = wasSide and ((state.sideTries or 0) + 1) or 1
+            if tries >= SIDE_MOVE_MAX_TRIES then
+                state.sideActive = false
+                state.sideTries = 0
+                state.sideStartedAt = nil
+                state.sideStand = nil
+            else
+                state.side = wasSide and state.side + 1.5708 or math.atan2(feet.z - target.position.z, feet.x - target.position.x) + 1.5708
+                state.sideActive = true
+                state.sideTries = tries
+                state.sideStartedAt = Clock.now
+                state.sideStand = nil
+                Stats.Add("mcomSideMoves")
+                Log.Limited("mcom side", string.format("%s refused at %.1f m - trying another side of the MCOM (bearing %.2f rad)", bot.name, d, state.side))
+            end
         end
         -- (With the slot in hand: 8 = the game started the interaction and it didn't finish; 0/1 = it never started.)
         local weapons = bot.player.soldier and bot.player.soldier.weaponsComponent
@@ -623,9 +671,6 @@ function Rush.Update(bot, transform, deltaTime, alive)
             bot.name, continuous and cycle - 0.5 or target.holdTime + 1.5, d, name, tostring(weapons and weapons.currentWeaponSlot), before, state.reach))
     end
     bot.action.interact = state.hold < (continuous and cycle - 0.5 or target.holdTime + 1.5)
-    if claims[target.key] and claims[target.key].playerId == bot.player.id then
-        claims[target.key].holding = state.hold > 0
-    end
     o.activity = string.format("holding interact to %s (%.1f of %.1f s, %.1f m)", what, state.hold, target.holdTime, d)
     if state.hold < deltaTime * 1.5 then
         Stats.Add(defender and "mcomDefuseTries" or "mcomArmTries")
