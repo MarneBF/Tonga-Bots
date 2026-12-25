@@ -101,9 +101,12 @@ local PHYS_STUCK = {
     UNWEDGE_DONE_DIST_SQ = 0.50 * 0.50, -- m^2 displacement ending short escape early for walk verification
     UNWEDGE_FAIL_DIST = 0.35, -- m minimum displacement before marking an executed short escape failed
     UNWEDGE_COOLDOWN = 0.20, -- s settle pause between short escape direction attempts
+    UNWEDGE_CONFLICT_COOLDOWN = 0.60, -- s cooldown after separation/input conflict aborts unwedge
     BACKOFF_STEPS = { 2.0, 4.0, 8.0, 16.0 }, -- s escalating retry waits when all 3 directions fail
     CRUMB_CURSOR_TTL = 15.0, -- s validity of saved PickEscapeCrumb scan cursor at the same anchor
     CRUMB_CURSOR_RADIUS_SQ = 2.5 * 2.5, -- m^2 anchor radius for saved PickEscapeCrumb scan cursor
+    CRUMB_BLOCKED_TTL = 2.0, -- s short-TTL skip for ray-blocked crumbs at the same anchor
+    CRUMB_BLOCKED_CAP = 8, -- max bounded ray-blocked crumb entries per bot
     LIFT_GUARD_RADIUS_SQ = 3.0 * 3.0, -- m^2 radius around a recent lift where re-marking is skipped
     LIFT_GUARD_DY = 2.5, -- m vertical band for recent obstacle lift guard
     LIFT_GUARD_TTL = 8.0, -- s window matching Navigator LIFT_COOLDOWN
@@ -507,7 +510,7 @@ function Steering.IsPhysicallyStuck(bot, feet)
     return true, phys.stage
 end
 
-local function abortUnwedgeNonFailure(phys)
+local function abortUnwedgeNonFailure(phys, fromConflict)
     local u = phys and phys.unwedge
     if not u or not u.active then
         return
@@ -515,20 +518,32 @@ local function abortUnwedgeNonFailure(phys)
     u.active = false
     u.activeBit = 0
     u.wantPoseEdge = true
+    if fromConflict then
+        local untilAt = Clock.now + PHYS_STUCK.UNWEDGE_CONFLICT_COOLDOWN
+        if untilAt > (u.cooldownUntil or 0.0) then
+            u.cooldownUntil = untilAt
+        end
+    end
     if ((phys.stage or 0) >= 2 or ((phys.stage or 0) >= 1 and u.hadOrdinaryRecovery))
         and Clock.now >= (phys.nextRetryAt or 0.0) then
         u.pendingProbe = true
     end
 end
 
-function Steering.CancelUnwedge(bot)
-    local phys = bot and bot.steer and bot.steer.phys
+function Steering.CancelUnwedge(bot, fromConflict)
+    local state = bot and bot.steer
+    local phys = state and state.phys
     if not phys then
         return
     end
     phys.pendingMove = false
     phys.pendingDt = 0.0
-    abortUnwedgeNonFailure(phys)
+    if phys.unwedge and phys.unwedge.active then
+        if (state.lowCeilingHold or 0.0) <= 0.0 then
+            bot.wantCrouch = false
+        end
+        abortUnwedgeNonFailure(phys, fromConflict == true)
+    end
 end
 
 function Steering.OnTaskReset(bot)
@@ -537,7 +552,7 @@ function Steering.OnTaskReset(bot)
         return
     end
     phys.backtrackExecTicks = 0
-    abortUnwedgeNonFailure(phys)
+    abortUnwedgeNonFailure(phys, false)
 end
 
 function Steering.ResetPhysicalProgress(bot, feet, soldier)
@@ -677,7 +692,20 @@ function Steering.SettlePhysicalProgress(bot, soldier, feet)
             phys.windowMoveSec = 0.0
             phys.windowAnchorX, phys.windowAnchorZ = feet.x, feet.z
             phys.windowExcursionSq = 0.0
-            if windowExcursionSq < PHYS_STUCK.MAX_EXCURSION_SQ then
+            if (phys.stage or 0) == 0 and adSq >= PHYS_STUCK.MOVED_EVIDENCE_SQ
+                and windowExcursionSq >= PHYS_STUCK.MAX_EXCURSION_SQ then
+                phys.stalledWindows = 0
+                phys.anchorX, phys.anchorY, phys.anchorZ = feet.x, feet.y, feet.z
+                phys.floorY = feet.y
+                phys.hasMoved = true
+            elseif (phys.stage or 0) >= 1 and windowExcursionSq >= PHYS_STUCK.MOVED_EVIDENCE_SQ then
+                -- Actively walking out of the 3 m zone (>= 1.5 m in this window): do not re-trigger unwedge mid-escape.
+                if Steering.OnPhysicalTrapped then
+                    Steering.OnPhysicalTrapped(bot, true, PHYS_STUCK.TRAPPED_TTL)
+                end
+            else
+                -- Still inside the stuck zone without escaping (< 1.5 m in this window):
+                -- escalate even under 0.30-1.49 m oscillation and re-arm unwedge retries once confirmed.
                 phys.stalledWindows = (phys.stalledWindows or 0) + 1
                 if (phys.stage or 0) == 0 and phys.stalledWindows >= PHYS_STUCK.SUSPECT_WINDOWS then
                     phys.stage = 1
@@ -704,16 +732,6 @@ function Steering.SettlePhysicalProgress(bot, soldier, feet)
                     if Steering.OnPhysicalTrapped then
                         Steering.OnPhysicalTrapped(bot, true, PHYS_STUCK.TRAPPED_TTL)
                     end
-                end
-            elseif (phys.stage or 0) == 0 then
-                phys.stalledWindows = 0
-                phys.anchorX, phys.anchorY, phys.anchorZ = feet.x, feet.y, feet.z
-                phys.floorY = feet.y
-                phys.hasMoved = true
-            else
-                -- Still inside the 3 m stuck zone: keep physical trapped renewed until true escape.
-                if Steering.OnPhysicalTrapped then
-                    Steering.OnPhysicalTrapped(bot, true, PHYS_STUCK.TRAPPED_TTL)
                 end
             end
         end
@@ -745,6 +763,34 @@ local function resolveHorizontalBasis(transform)
         rx, rz = fz, -fx
     end
     return fx, fz, rx, rz
+end
+
+-- Checks before Bot:ApplyPose whether post-separation / post-combat movement conflicts with an active unwedge
+-- action, cancelling cleanly with conflict cooldown so separation-reversed ticks never trigger SetPose(Crouch).
+function Steering.CheckUnwedgeConflict(bot, transform)
+    local state = bot and bot.steer
+    local phys = state and state.phys
+    local u = phys and phys.unwedge
+    if not u or not u.active then
+        return false
+    end
+    local move = bot.move
+    local fwd = move and (move.forward or 0.0) or 0.0
+    local str = move and (move.strafe or 0.0) or 0.0
+    local mag = math.abs(fwd) + math.abs(str)
+    if (move and move.prone == true) or mag <= 0.1 or not transform then
+        Steering.CancelUnwedge(bot, true)
+        return true
+    end
+    local fx, fz, rx, rz = resolveHorizontalBasis(transform)
+    local wx = fx * fwd - rx * str
+    local wz = fz * fwd - rz * str
+    local wlen = math.sqrt(wx * wx + wz * wz)
+    if wlen <= 1e-3 or ((wx * u.dirX + wz * u.dirZ) / wlen) <= 0.25 then
+        Steering.CancelUnwedge(bot, true)
+        return true
+    end
+    return false
 end
 
 function Steering.RecordExecutedMove(bot, soldier, transform, deltaTime, validFootMove, fromBotUpdate, unwedgeAllowed)
@@ -782,8 +828,11 @@ function Steering.RecordExecutedMove(bot, soldier, transform, deltaTime, validFo
             end
         end
         if aborted then
-            abortUnwedgeNonFailure(phys)
-        else
+            if (state.lowCeilingHold or 0.0) <= 0.0 then
+                bot.wantCrouch = false
+            end
+            abortUnwedgeNonFailure(phys, true)
+        elseif validFootMove then
             u.executedTicks = (u.executedTicks or 0) + 1
             u.elapsed = (u.elapsed or 0.0) + dt
             local crouched = (soldier == nil)
@@ -791,6 +840,10 @@ function Steering.RecordExecutedMove(bot, soldier, transform, deltaTime, validFo
             if crouched then
                 u.poseElapsed = (u.poseElapsed or 0.0) + dt
             end
+        else
+            -- Same-direction teammate yield: keep elapsed timeout bounded without crediting executedTicks or
+            -- poseElapsed so yield ticks never hard-fail a valid escape direction.
+            u.elapsed = (u.elapsed or 0.0) + dt
         end
     end
     if state.backtrackTimer > 0 and state.backtrackTo ~= nil and not state.backtrackWater
@@ -868,7 +921,12 @@ local function newState()
         crumbProbeAt = -1e9,
         crumbProbeMinDist = nil,
         crumbProbeMaxDist = nil,
+        crumbProbeMaxDy = nil,
         crumbProbeFallbackMin = nil,
+        crumbProbeFallbackMaxDy = nil,
+        crumbProbeAllowWater = nil,
+        crumbProbeTail = nil,
+        crumbBlocked = nil,
         swimBacktrackUntil = nil,
         crumbs = {},
         turnSlowTime = 0.0,
@@ -1469,9 +1527,74 @@ local function crumbLineClear(feet, point, dist, allowWater)
     return not isBlockedHit(chest) and not isBlockedHit(knee)
 end
 
+local function isCrumbRayBlocked(state, feet, c, inWater, now)
+    local list = state and state.crumbBlocked
+    if not list then
+        return false
+    end
+    for i = 1, #list do
+        local rec = list[i]
+        if rec.allowWater == inWater and now >= rec.at and now < rec.untilTime
+            and math.abs(feet.y - rec.ay) <= FLOOR_MISMATCH_DY
+            and math.abs(c.y - rec.cy) <= ESCAPE_OPT.CRUMB_FAIL_MAX_DY then
+            local adx, adz = feet.x - rec.ax, feet.z - rec.az
+            local cdx, cdz = c.x - rec.cx, c.z - rec.cz
+            if (adx * adx + adz * adz) < PHYS_STUCK.CRUMB_CURSOR_RADIUS_SQ
+                and (cdx * cdx + cdz * cdz) < 0.25 then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function markCrumbRayBlocked(state, feet, c, inWater, now)
+    local list = state.crumbBlocked
+    if not list then
+        list = {}
+        state.crumbBlocked = list
+    end
+    local untilTime = now + PHYS_STUCK.CRUMB_BLOCKED_TTL
+    local slot = nil
+    local oldestIdx, oldestTime = 1, math.huge
+    for i = 1, #list do
+        local rec = list[i]
+        if rec.allowWater == inWater and math.abs(c.y - rec.cy) <= ESCAPE_OPT.CRUMB_FAIL_MAX_DY
+            and (c.x - rec.cx) ^ 2 + (c.z - rec.cz) ^ 2 < 0.25
+            and (feet.x - rec.ax) ^ 2 + (feet.z - rec.az) ^ 2 < PHYS_STUCK.CRUMB_CURSOR_RADIUS_SQ then
+            rec.ax, rec.ay, rec.az = feet.x, feet.y, feet.z
+            rec.cx, rec.cy, rec.cz = c.x, c.y, c.z
+            rec.at, rec.untilTime = now, untilTime
+            return
+        end
+        if (now < rec.at or now >= rec.untilTime) and not slot then
+            slot = rec
+        elseif rec.untilTime < oldestTime then
+            oldestIdx, oldestTime = i, rec.untilTime
+        end
+    end
+    if slot then
+        slot.ax, slot.ay, slot.az = feet.x, feet.y, feet.z
+        slot.cx, slot.cy, slot.cz = c.x, c.y, c.z
+        slot.allowWater, slot.at, slot.untilTime = inWater, now, untilTime
+    elseif #list < PHYS_STUCK.CRUMB_BLOCKED_CAP then
+        list[#list + 1] = {
+            ax = feet.x, ay = feet.y, az = feet.z,
+            cx = c.x, cy = c.y, cz = c.z,
+            allowWater = inWater, at = now, untilTime = untilTime,
+        }
+    else
+        local rec = list[oldestIdx]
+        rec.ax, rec.ay, rec.az = feet.x, feet.y, feet.z
+        rec.cx, rec.cy, rec.cz = c.x, c.y, c.z
+        rec.allowWater, rec.at, rec.untilTime = inWater, now, untilTime
+    end
+end
+
 -- Selects a non-failed breadcrumb for backing out. When checkClear is true, only returns a candidate whose
 -- slope-aware clearance probe passed (never falling back to ray-blocked crumbs). Distinguishes hitting the 4-probe
--- budget from ray-blocked candidates by saving a scan cursor across rounds without pruning unprobed history.
+-- budget from ray-blocked candidates via a full-signature cursor plus a bounded short-TTL ray-blocked cache so
+-- alternating Steering/Navigator ranges advance cleanly without pruning unprobed history.
 function Steering.PickEscapeCrumb(state, feet, minDist, maxDist, maxDy, checkClear, fallbackMinDist, fallbackMaxDy, allowWater)
     local crumbs = state and state.crumbs
     if not crumbs or #crumbs == 0 then
@@ -1479,12 +1602,17 @@ function Steering.PickEscapeCrumb(state, feet, minDist, maxDist, maxDy, checkCle
     end
     local now = Clock.now
     local inWater = allowWater == true
+    local tailCrumb = crumbs[#crumbs]
     local startCi = #crumbs
     if checkClear and state.crumbProbeCursor ~= nil and state.crumbProbeAnchorX ~= nil
         and state.crumbProbeLen == #crumbs
+        and state.crumbProbeTail == tailCrumb
         and state.crumbProbeMinDist == minDist
         and state.crumbProbeMaxDist == maxDist
+        and state.crumbProbeMaxDy == maxDy
         and state.crumbProbeFallbackMin == fallbackMinDist
+        and state.crumbProbeFallbackMaxDy == fallbackMaxDy
+        and state.crumbProbeAllowWater == inWater
         and now >= (state.crumbProbeAt or -1e9)
         and (now - (state.crumbProbeAt or -1e9)) < PHYS_STUCK.CRUMB_CURSOR_TTL
         and math.abs(feet.y - (state.crumbProbeAnchorY or feet.y)) <= FLOOR_MISMATCH_DY then
@@ -1513,7 +1641,7 @@ function Steering.PickEscapeCrumb(state, feet, minDist, maxDist, maxDy, checkCle
             if not inWater then
                 hardDirFailed, softDirDemoted = Steering.IsEscapeDirFailed(state, feet, c)
             end
-            if not hardDirFailed then
+            if not hardDirFailed and not (checkClear and isCrumbRayBlocked(state, feet, c, inWater, now)) then
                 local clear = not checkClear
                 if checkClear then
                     if probesLeft <= 0 then
@@ -1522,6 +1650,9 @@ function Steering.PickEscapeCrumb(state, feet, minDist, maxDist, maxDy, checkCle
                     end
                     probesLeft -= 1
                     clear = crumbLineClear(feet, c, cd, inWater)
+                    if not clear then
+                        markCrumbRayBlocked(state, feet, c, inWater, now)
+                    end
                 end
                 if clear then
                     if inPrimary then
@@ -1553,22 +1684,34 @@ function Steering.PickEscapeCrumb(state, feet, minDist, maxDist, maxDy, checkCle
             state.crumbProbeAnchorY = feet.y
             state.crumbProbeAnchorZ = feet.z
             state.crumbProbeLen = #crumbs
+            state.crumbProbeTail = tailCrumb
             state.crumbProbeAt = now
             state.crumbProbeMinDist = minDist
             state.crumbProbeMaxDist = maxDist
+            state.crumbProbeMaxDy = maxDy
             state.crumbProbeFallbackMin = fallbackMinDist
+            state.crumbProbeFallbackMaxDy = fallbackMaxDy
+            state.crumbProbeAllowWater = inWater
         else
             state.crumbProbeCursor = nil
+            state.crumbProbeTail = nil
             state.crumbProbeMinDist = nil
             state.crumbProbeMaxDist = nil
+            state.crumbProbeMaxDy = nil
             state.crumbProbeFallbackMin = nil
+            state.crumbProbeFallbackMaxDy = nil
+            state.crumbProbeAllowWater = nil
         end
         return nil
     end
     state.crumbProbeCursor = nil
+    state.crumbProbeTail = nil
     state.crumbProbeMinDist = nil
     state.crumbProbeMaxDist = nil
+    state.crumbProbeMaxDy = nil
     state.crumbProbeFallbackMin = nil
+    state.crumbProbeFallbackMaxDy = nil
+    state.crumbProbeAllowWater = nil
     local picked = crumbs[pickIdx]
     for i = #crumbs, pickIdx + 1, -1 do
         table.remove(crumbs, i)
@@ -2166,6 +2309,10 @@ local function runUnwedgeStep(bot, state, transform, feet, deltaTime, keepView, 
                     u.triedMask = 0
                     u.pendingProbe = false
                     Stats.Add("crouchUnwedgeMoved")
+                else
+                    -- Timed out without enough executed non-yield ticks: back off briefly without marking failed.
+                    u.cooldownUntil = math.max(u.cooldownUntil or 0.0, Clock.now + PHYS_STUCK.UNWEDGE_CONFLICT_COOLDOWN)
+                    u.pendingProbe = true
                 end
             end
         end
@@ -3232,10 +3379,17 @@ function Steering.Reset(bot)
     state.crumbProbeAnchorY = nil
     state.crumbProbeAnchorZ = nil
     state.crumbProbeLen = 0
+    state.crumbProbeTail = nil
     state.crumbProbeAt = -1e9
     state.crumbProbeMinDist = nil
     state.crumbProbeMaxDist = nil
+    state.crumbProbeMaxDy = nil
     state.crumbProbeFallbackMin = nil
+    state.crumbProbeFallbackMaxDy = nil
+    state.crumbProbeAllowWater = nil
+    if state.crumbBlocked then
+        table.clear(state.crumbBlocked)
+    end
     state.doorActionAt = -1e9
     if state.phys then
         resetPhysState(state.phys, false, false)

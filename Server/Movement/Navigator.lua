@@ -1292,9 +1292,42 @@ local function trackMovingRequest(nav, goal, moving, taskOwner, targetKey)
     nav.requestTrackZ = goal.z
 end
 
+-- Rate-limited obstacle lift near `feet` on path failure: 8.0 s after lifting >= 1 obstacle, 2.0 s after an
+-- empty scan. Runs before BadGoals.OnPathResult so a live obstacle lift never poisons shared BadGoals.
+local function tryLiftObstaclesOnFail(bot, nav, feet)
+    local now = Clock.now
+    local recentLift = nav.lastLiftPos ~= nil
+        and now >= (nav.lastLiftAt or -1e9)
+        and now - (nav.lastLiftAt or -1e9) < RECOVER_OPT.LIFT_COOLDOWN
+        and flatDistance(feet, nav.lastLiftPos) < RECOVER_OPT.LIFT_RADIUS
+        and math.abs(feet.y - nav.lastLiftPos.y) <= RECOVER_OPT.LIFT_MAX_DY
+    local recentEmptyLift = nav.lastEmptyLiftPos ~= nil
+        and now >= (nav.lastEmptyLiftAt or -1e9)
+        and now - (nav.lastEmptyLiftAt or -1e9) < RECOVER_OPT.LIFT_EMPTY_COOLDOWN
+        and flatDistance(feet, nav.lastEmptyLiftPos) < RECOVER_OPT.LIFT_RADIUS
+        and math.abs(feet.y - nav.lastEmptyLiftPos.y) <= RECOVER_OPT.LIFT_MAX_DY
+    if recentLift or recentEmptyLift then
+        return false
+    end
+    local lifted = NavMesh:ClearObstaclesNear(feet, 4.0)
+    if lifted > 0 then
+        Stats.Add("obstaclesLifted")
+        Log.Limited("lifted", string.format("%s: no path from [%.1f, %.1f, %.1f] - lifting %d blocked obstacle cell(s) near it",
+            bot.name, feet.x, feet.y, feet.z, lifted))
+        nav.lastLiftPos = feet
+        nav.lastLiftAt = now
+        nav.lastLiftPendingCheck = true
+        return true
+    end
+    nav.lastEmptyLiftPos = feet
+    nav.lastEmptyLiftAt = now
+    nav.lastLiftPendingCheck = false
+    return false
+end
+
 -- A finished search: resume at the segment nearest the bot (it moved during the search), measured to the line, not the
 -- points (paths only have corner points). 12 m+ from all of it: stale, request again.
-local function takeFinished(bot, nav, feet, goal, state, waypoints, finishedOwner, finishedOwnerKey, finishedMoving, finishedTarget, trackX, trackZ, wasRedirected)
+local function takeFinished(bot, nav, feet, goal, state, waypoints, finishedOwner, finishedOwnerKey, finishedMoving, finishedTarget, trackX, trackZ, wasRedirected, liftedNow)
     nav.request = 0
     local cutStub = false
     local internalReplan = false
@@ -1498,36 +1531,10 @@ local function takeFinished(bot, nav, feet, goal, state, waypoints, finishedOwne
         Log.Limited("path failed", string.format("%s: no path from [%.1f, %.1f, %.1f] (%s) to [%.1f, %.1f, %.1f] %.0f m away", bot.name,
             feet.x, feet.y, feet.z, onMesh and string.format("navmesh %.1f m off", math.sqrt((onMesh.x - feet.x) ^ 2 + (onMesh.z - feet.z) ^ 2 + (onMesh.y - feet.y) ^ 2))
                 or "off the navmesh", goal.x, goal.y, goal.z, flatDistance(goal, feet)))
-        -- No path at all: obstacles blocked by repeated long stucks next to the bot left it no way out - lift them.
-        -- Separate cooldowns: 8.0 s after lifting >= 1 obstacle, 2.0 s after an empty scan; only fast-retry when lifted > 0.
-        local now = Clock.now
-        local recentLift = nav.lastLiftPos ~= nil
-            and now >= (nav.lastLiftAt or -1e9)
-            and now - (nav.lastLiftAt or -1e9) < RECOVER_OPT.LIFT_COOLDOWN
-            and flatDistance(feet, nav.lastLiftPos) < RECOVER_OPT.LIFT_RADIUS
-            and math.abs(feet.y - nav.lastLiftPos.y) <= RECOVER_OPT.LIFT_MAX_DY
-        local recentEmptyLift = nav.lastEmptyLiftPos ~= nil
-            and now >= (nav.lastEmptyLiftAt or -1e9)
-            and now - (nav.lastEmptyLiftAt or -1e9) < RECOVER_OPT.LIFT_EMPTY_COOLDOWN
-            and flatDistance(feet, nav.lastEmptyLiftPos) < RECOVER_OPT.LIFT_RADIUS
-            and math.abs(feet.y - nav.lastEmptyLiftPos.y) <= RECOVER_OPT.LIFT_MAX_DY
-        local fastRetryAfterLift = false
-        if not recentLift and not recentEmptyLift then
-            local lifted = NavMesh:ClearObstaclesNear(feet, 4.0)
-            if lifted > 0 then
-                Stats.Add("obstaclesLifted")
-                Log.Limited("lifted", string.format("%s: no path from [%.1f, %.1f, %.1f] - lifting %d blocked obstacle cell(s) near it",
-                    bot.name, feet.x, feet.y, feet.z, lifted))
-                nav.lastLiftPos = feet
-                nav.lastLiftAt = now
-                nav.lastLiftPendingCheck = true
-                nav.retryTimer = 0
-                fastRetryAfterLift = true
-            else
-                nav.lastEmptyLiftPos = feet
-                nav.lastEmptyLiftAt = now
-                nav.lastLiftPendingCheck = false
-            end
+        -- No path at all: obstacles blocked by repeated long stucks next to the bot were lifted above before BadGoals.
+        local fastRetryAfterLift = liftedNow == true
+        if fastRetryAfterLift then
+            nav.retryTimer = 0
         end
         if not fastRetryAfterLift and onMesh and not Water.IsDeep(onMesh) and (nav.meshRecoverCooldown or 0) <= 0
             and not (bot.steer.water and (bot.steer.water.swimming or bot.steer.water.crossing))
@@ -2118,6 +2125,7 @@ local function resetTaskNav(nav, bot, taskOwner)
     nav.crumbEscapeDone = false
     nav.lastEscapeCrumb = nil
     nav.lastEscapeAt = -1e9
+    nav.lastLiftPendingCheck = false
     nav.doorExitNonePos = nil
     nav.doorExitNoneAt = -1e9
     if bot and bot.steer then
@@ -2378,10 +2386,23 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
                 nav.unreachableOrig = nil
                 nav.unreachableMoving = nil
             end
-            if not wasRedirected then
-                BadGoals.OnPathResult(bot, nav, feet, actualGoal, state, waypoints or {}, finishedMoving, peers, logicalGoal)
+            local liftedNow = false
+            if state == "failed" then
+                liftedNow = tryLiftObstaclesOnFail(bot, nav, feet)
             end
-            local cutStub, internalReplan = takeFinished(bot, nav, feet, actualGoal, state, waypoints, finishedOwner, finishedOwnerKey, finishedMoving, finishedTarget, finishedTrackX, finishedTrackZ, wasRedirected)
+            if not wasRedirected then
+                if liftedNow then
+                    nav.unreachable = nil
+                    nav.unreachableOrig = nil
+                    nav.unreachableMoving = nil
+                    nav.unreachableFromX = nil
+                    nav.unreachableFromY = nil
+                    nav.unreachableFromZ = nil
+                else
+                    BadGoals.OnPathResult(bot, nav, feet, actualGoal, state, waypoints or {}, finishedMoving, peers, logicalGoal)
+                end
+            end
+            local cutStub, internalReplan = takeFinished(bot, nav, feet, actualGoal, state, waypoints, finishedOwner, finishedOwnerKey, finishedMoving, finishedTarget, finishedTrackX, finishedTrackZ, wasRedirected, liftedNow)
             local fullProbeReady = isProbe and not wasRedirected and not cutStub and state == "ready" and #nav.path > 0
             if fullProbeReady and bot.steer then
                 bot.steer.progressMark = nil
@@ -2524,7 +2545,9 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
     -- urgent revives, and normal 3 s emptyRetry when #nav.path == 0.
     local phys = bot.steer and bot.steer.phys
     local isUrgentRevive = bot.revive ~= nil and taskOwner == bot.revive
-    local physBackoffActive = phys ~= nil and (phys.stage or 0) >= 2 and Clock.now < (phys.nextRetryAt or 0.0)
+    local physBackoffActive = phys ~= nil and (phys.stage or 0) >= 2
+        and (phys.lastClock == nil or Clock.now >= phys.lastClock)
+        and Clock.now < (phys.nextRetryAt or 0.0)
     if physBackoffActive and nav.stuck and not goalMoved and not isUrgentRevive and not nav.areaBypass
         and phys.anchorX ~= nil and phys.replanGoalX ~= nil then
         local adx, adz = feet.x - phys.anchorX, feet.z - phys.anchorZ

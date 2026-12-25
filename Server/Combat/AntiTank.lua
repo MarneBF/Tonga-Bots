@@ -56,6 +56,7 @@ local HUNT_BACK_TO = 20.0
 local HUNT_BACK_DISTANCES = { HUNT_BACK_TO, 14.0, 12.0 } -- m candidate backoff distances; shorter ones used only if deep water blocks farther ones
 local HUNT_BACK_MIN_GOAL = 11.5 -- m minimum distance from target to keep reusing an active backoff goal
 local HUNT_BACK_STEP_MIN = 0.5 -- m minimum additional retreat required to try a backoff distance
+local HUNT_BACK_LONG_STEP_SQ = 25.0 -- m^2 backoff step above which 1/3 and 2/3 points are also checked for narrow canals
 local WATER_CACHE_MAX = 128 -- max shared vehicle water-depth entries cached per level
 local HUNT_WATER_DEEP = 1.4 -- m water depth matching Water.IsDeep (EnterSwimStateDepth)
 local HUNT_WATER_SUBMERGED = 0.8 -- m below water surface before Water.InWater fallback check
@@ -509,7 +510,27 @@ local function cachedMissileData(s, soldier, launcherSlot)
     return s.missile, s.missileRead
 end
 
-local function validateBackoffGoal(bot, feet, targetPos, awayX, awayZ, cand, team, hasDryMesh)
+local function isBackoffSegmentPointValid(feet, pt, team, hasNavSnap)
+    if isOutsideCombatArea(pt, team) or isInDeepWater(pt, true) then
+        return false
+    end
+    if hasNavSnap then
+        local ptSnap = NavMesh:Snap(pt)
+        if not ptSnap then
+            return false
+        end
+        local dx, dz = ptSnap.x - pt.x, ptSnap.z - pt.z
+        if (dx * dx + dz * dz) > HUNT_WATER_DRY_MESH_DIST_SQ
+            or math.abs(ptSnap.y - feet.y) >= HUNT_WATER_DRY_MESH_DY
+            or isOutsideCombatArea(ptSnap, team)
+            or isInDeepWater(ptSnap, true) then
+            return false
+        end
+    end
+    return true
+end
+
+local function validateBackoffGoal(bot, feet, targetPos, awayX, awayZ, cand, team, hasNavSnap)
     if isOutsideCombatArea(cand, team) then
         return nil
     end
@@ -519,12 +540,8 @@ local function validateBackoffGoal(bot, feet, targetPos, awayX, awayZ, cand, tea
     if isInDeepWater(cand, true) then
         return nil
     end
-    local mid = vector.create((feet.x + cand.x) * 0.5, feet.y, (feet.z + cand.z) * 0.5)
-    if isOutsideCombatArea(mid, team) or isInDeepWater(mid, true) then
-        return nil
-    end
     local goal = cand
-    if hasDryMesh then
+    if hasNavSnap then
         local snapped = NavMesh:Snap(cand)
         if not snapped then
             return nil
@@ -534,29 +551,32 @@ local function validateBackoffGoal(bot, feet, targetPos, awayX, awayZ, cand, tea
             or math.abs(snapped.y - feet.y) >= HUNT_WATER_DRY_MESH_DY then
             return nil
         end
-        if ((snapped.x - feet.x) * awayX + (snapped.z - feet.z) * awayZ) <= 0.0 then
-            return nil
-        end
-        local tdx, tdz = snapped.x - targetPos.x, snapped.z - targetPos.z
-        if (tdx * tdx + tdz * tdz) <= ROCKET_MIN * ROCKET_MIN then
-            return nil
-        end
         if isOutsideCombatArea(snapped, team)
             or (BadGoals.TargetUnreachable and BadGoals.TargetUnreachable(bot, snapped))
             or isInDeepWater(snapped, true) then
             return nil
         end
-        local midSnap = NavMesh:Snap(mid)
-        if not midSnap then
-            return nil
-        end
-        local mdx, mdz = midSnap.x - mid.x, midSnap.z - mid.z
-        if (mdx * mdx + mdz * mdz) > HUNT_WATER_DRY_MESH_DIST_SQ
-            or math.abs(midSnap.y - feet.y) >= HUNT_WATER_DRY_MESH_DY
-            or isInDeepWater(midSnap, true) then
-            return nil
-        end
         goal = snapped
+    end
+    if ((goal.x - feet.x) * awayX + (goal.z - feet.z) * awayZ) <= 0.0 then
+        return nil
+    end
+    local tdx, tdz = goal.x - targetPos.x, goal.z - targetPos.z
+    if (tdx * tdx + tdz * tdz) <= ROCKET_MIN * ROCKET_MIN then
+        return nil
+    end
+    local stepDx, stepDz = goal.x - feet.x, goal.z - feet.z
+    local mid = vector.create(feet.x + stepDx * 0.5, feet.y, feet.z + stepDz * 0.5)
+    if not isBackoffSegmentPointValid(feet, mid, team, hasNavSnap) then
+        return nil
+    end
+    if (stepDx * stepDx + stepDz * stepDz) > HUNT_BACK_LONG_STEP_SQ then
+        local third1 = vector.create(feet.x + stepDx / 3.0, feet.y, feet.z + stepDz / 3.0)
+        local third2 = vector.create(feet.x + stepDx * (2.0 / 3.0), feet.y, feet.z + stepDz * (2.0 / 3.0))
+        if not isBackoffSegmentPointValid(feet, third1, team, hasNavSnap)
+            or not isBackoffSegmentPointValid(feet, third2, team, hasNavSnap) then
+            return nil
+        end
     end
     if NavMesh and NavMesh.IsReachable then
         local ok, onMesh = NavMesh:IsReachable(feet, goal)
@@ -570,14 +590,14 @@ end
 local function computeBackoffGoal(bot, targetPos, targetD, me, team, sameBackoff, prevHunt)
     local feet = me.feet
     local awayX, awayZ = feet.x - targetPos.x, feet.z - targetPos.z
-    local hasDryMesh = NavMesh ~= nil and NavMesh.Snap ~= nil and NavMesh:Snap(feet) ~= nil
+    local hasNavSnap = NavMesh ~= nil and NavMesh.Snap ~= nil
     if sameBackoff and prevHunt ~= nil then
         local toPrevSq = (prevHunt.x - feet.x) ^ 2 + (prevHunt.z - feet.z) ^ 2
         local prevDistSq = (prevHunt.x - targetPos.x) ^ 2 + (prevHunt.z - targetPos.z) ^ 2
         if toPrevSq > 1.0 and prevDistSq >= HUNT_BACK_MIN_GOAL * HUNT_BACK_MIN_GOAL
             and prevDistSq > targetD * targetD
             and ((prevHunt.x - feet.x) * awayX + (prevHunt.z - feet.z) * awayZ) >= 0.0 then
-            local reused = validateBackoffGoal(bot, feet, targetPos, awayX, awayZ, prevHunt, team, hasDryMesh)
+            local reused = validateBackoffGoal(bot, feet, targetPos, awayX, awayZ, prevHunt, team, hasNavSnap)
             if reused then
                 return reused
             end
@@ -588,7 +608,7 @@ local function computeBackoffGoal(bot, targetPos, targetD, me, team, sameBackoff
     for _, candDist in ipairs(HUNT_BACK_DISTANCES) do
         if candDist > targetD + HUNT_BACK_STEP_MIN then
             local cand = vector.create(targetPos.x + awayDirX * candDist, feet.y, targetPos.z + awayDirZ * candDist)
-            local validGoal = validateBackoffGoal(bot, feet, targetPos, awayX, awayZ, cand, team, hasDryMesh)
+            local validGoal = validateBackoffGoal(bot, feet, targetPos, awayX, awayZ, cand, team, hasNavSnap)
             if validGoal then
                 return validGoal
             end
@@ -1169,6 +1189,13 @@ local function updateRocketCheck(s, bot, soldier)
 end
 
 local function queueRocketCheck(s, bot, soldier, r)
+    if r.leftTube then
+        Stats.Add("rocketsLeftTube")
+        Log.Limited("rocket result", string.format("%s rocket at %s: it left the tube - slot %d %d -> %d, best facing %.3f, %s",
+            bot.name, r.typeName, r.slot, r.countBefore, r.afterRounds or -1, r.bestFacing,
+            r.inHandAt and string.format("in hand at %.1f s", r.inHandAt) or "never in hand"))
+        return
+    end
     local startedAt = r.firedWallAt or Clock.now
     s.rocketCheck = {
         slot = r.slot,
@@ -1225,6 +1252,8 @@ function AntiTank.Cancel(bot, soldier)
             clearPutAway(s)
             Stats.Add("rocketsUnconfirmed")
         end
+    elseif soldier == false or (s.putAwaySoldier ~= nil and s.putAwaySoldier ~= activeSoldier) then
+        clearPutAway(s)
     end
     s.lunge = nil
     s.mine = nil
@@ -1347,18 +1376,29 @@ local function updateRocket(bot, soldier, me, deltaTime)
     end
     local roundsNow = nil
     if r.firedAt and elapsed > r.firedAt + 0.6 and elapsed < FIRE_UNTIL then
-        roundsNow = Weapon.SlotRounds(soldier, slot)
-        if roundsNow >= r.countBefore then
-            r.firedAt = nil -- pressed, the count didn't drop: allow re-draw/retry (keep r.lastPress and r.firedWallAt)
+        if not r.leftTube then
+            roundsNow = Weapon.SlotRounds(soldier, slot)
+            if roundsNow >= 0 and r.countBefore >= 0 and roundsNow < r.countBefore then
+                r.leftTube = true
+                r.afterRounds = roundsNow
+            elseif roundsNow >= r.countBefore then
+                r.firedAt = nil -- pressed, the count didn't drop: allow re-draw/retry (keep r.lastPress and r.firedWallAt)
+            end
         end
     end
     if not r.firedAt and r.lastPress ~= nil then
-        if roundsNow == nil then
-            roundsNow = Weapon.SlotRounds(soldier, slot)
-        end
-        if roundsNow >= 0 and r.countBefore >= 0 and roundsNow < r.countBefore then
-            -- Delayed ammo drop confirmed from the earlier press: restore completion timing without pressing fire again.
+        if r.leftTube then
             r.firedAt = r.lastPress
+        else
+            if roundsNow == nil then
+                roundsNow = Weapon.SlotRounds(soldier, slot)
+            end
+            if roundsNow >= 0 and r.countBefore >= 0 and roundsNow < r.countBefore then
+                -- Delayed ammo drop confirmed from the earlier press: restore completion timing without pressing fire again.
+                r.leftTube = true
+                r.afterRounds = roundsNow
+                r.firedAt = r.lastPress
+            end
         end
     end
     if not inHand and not r.firedAt and elapsed < FIRE_UNTIL - 1 then
@@ -1412,11 +1452,15 @@ local function updateRocket(bot, soldier, me, deltaTime)
         clearRocketInputs(bot, action)
     end
     if elapsed >= endAt + 0.15 or elapsed >= ROCKET_WINDOW then
-        local after = roundsNow ~= nil and roundsNow or Weapon.SlotRounds(soldier, slot)
-        if after < 0 then
+        local after = r.leftTube and r.afterRounds or (roundsNow ~= nil and roundsNow or Weapon.SlotRounds(soldier, slot))
+        if not r.leftTube and after < 0 and elapsed < ROCKET_WINDOW then
+            -- Transient unreadable slot on follow-through exit: wait until readable or ROCKET_WINDOW.
+            return true
+        end
+        if not r.leftTube and after < 0 then
             Stats.Add("rocketsUnconfirmed")
         else
-            local left = r.countBefore >= 0 and after < r.countBefore
+            local left = r.leftTube == true or (r.countBefore >= 0 and after < r.countBefore)
             Stats.Add(left and "rocketsLeftTube" or "rocketsNotFired")
             if not left then
                 s.cooldown = math.max(s.cooldown, 15)

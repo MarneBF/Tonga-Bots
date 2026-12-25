@@ -131,12 +131,11 @@ local function noteLocalFail(botId, feet, goal, now)
     end
 end
 
-local function isGoalProvenDisconnectedFromTeam(feet, goal, peers)
-    if not feet or not goal or not peers or #peers == 0 or not NavMesh or NavMesh.IsReachable == nil then
+local function isOriginConnectedToTeam(feet, peers)
+    if not feet or not peers or #peers == 0 or not NavMesh or NavMesh.IsReachable == nil then
         return false
     end
-    local gOk, gOnMesh = NavMesh:IsReachable(feet, goal)
-    if not (gOnMesh == true and gOk == false) then
+    if isIsolatedOnMesh(feet, peers) then
         return false
     end
     local count = #peers
@@ -189,7 +188,7 @@ local function untrustedFailedOrigin(bot, nav, feet, goal, peers, now)
             and math.abs(feet.y - (nav.unreachableFromY or feet.y)) <= SAME_FLOOR_DY then
             local botId = bot and ((bot.player and bot.player.id) or bot.id) or 0
             if not hasIndependentLocalFail(botId, feet, goal, now)
-                and not isGoalProvenDisconnectedFromTeam(feet, goal, peers) then
+                and not isOriginConnectedToTeam(feet, peers) then
                 noteLocalFail(botId, feet, goal, now)
                 return "same-spot failure without movement history"
             end
@@ -370,6 +369,9 @@ function BadGoals.OnPathResult(bot, nav, feet, goal, state, waypoints, moving, p
             BadGoals.OnBadGoal(bot, feet, goal, belowY)
         end
     else
+        if state == "failed" and not isMoving and nav.lastLiftPendingCheck == true then
+            nav.lastLiftPendingCheck = false
+        end
         nav.unreachable = goal
         nav.unreachableOrig = checkOrig
         nav.unreachableMoving = isMoving
