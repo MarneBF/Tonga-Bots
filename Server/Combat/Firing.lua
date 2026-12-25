@@ -104,8 +104,8 @@ local function noteShots(bot, combat, action, live, info, target, distance, shot
 end
 
 -- Fires at target for this tick. aim: Aiming.Aim's result; live / info: Weapon.Live / Weapon.Info of the gun in hand.
--- getBot: player -> Bot (near misses on bot targets).
-function Firing.Update(bot, combat, action, soldier, target, aim, live, info, deltaTime, getBot)
+-- getBot: player -> Bot (near misses on bot targets). canCloseIn: optional predicate (bot, teamId, pos) -> bool.
+function Firing.Update(bot, combat, action, soldier, target, aim, live, info, deltaTime, getBot, canCloseIn)
     local distance = aim.distance
     local onTarget = Aiming.OnTarget(bot, aim)
 
@@ -241,8 +241,10 @@ function Firing.Update(bot, combat, action, soldier, target, aim, live, info, de
     -- is shooting it.
     local beingShotByIt = combat.attackerTimer > 0 and combat.attackerId == target.id
     local savingAmmo = automatic and combat.lowAmmo and distance > (combat.closingIn and 36 or 40) and not beingShotByIt
-    -- (An unreachable target is never "out of range": closing in can't get there.)
-    local outOfRange = ((effectiveRange > 0 and distance > holdLine) or savingAmmo) and not BadGoals.TargetUnreachable(bot, target.position)
+    -- (An unreachable, deep-water, or out-of-bounds target is never "out of range": closing in can't get there.)
+    local wantCloseIn = (effectiveRange > 0 and distance > holdLine) or savingAmmo
+    local outOfRange = wantCloseIn and not BadGoals.TargetUnreachable(bot, target.position)
+        and (canCloseIn == nil or canCloseIn(bot, bot.player and bot.player.teamId, target.position))
     if outOfRange and not combat.closingIn and Clock.now - combat.closingInEndedAt < 3 then
         Stats.Add("closingInFlips") -- back to closing in within 3 s of stopping: flicker at the line
     end

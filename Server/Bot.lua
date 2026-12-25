@@ -33,6 +33,32 @@ local REVIVE_UNDER_FIRE_RANGE = 20.0
 -- Short window to defer thinking when Player:Killed arrives before the engine updates soldier.isAlive / snapshot.
 local KILL_GUARD_TIME = 0.5
 local SWIM_IDLE_INPUT = 0.1 -- maximum combined forward and strafe input for a swim exit from rest
+local AIRBORNE_LAND_GROUND_DIST = 3.0 -- meters below feet and horizontal radius to confirm landing after a plane exit
+local AIRBORNE_LAND_GROUND_DIST_SQ = AIRBORNE_LAND_GROUND_DIST * AIRBORNE_LAND_GROUND_DIST
+local AIRBORNE_LAND_CONFIRM_TIME = 0.15 -- seconds of sustained ground contact before clearing post-exit airborne guard
+local AIRBORNE_LAND_SETTLE_TIME = 0.5 -- seconds of level vertical motion before clearing post-exit airborne guard
+local AIRBORNE_LAND_MAX_SPEED = 0.5 -- max vertical speed in m/s counted as level ground contact
+local AIRBORNE_LAND_CONTACT_MIN_SPEED = -2.5 -- m/s min vertical speed for foot-contact landing confirmation (downhill running)
+local AIRBORNE_LAND_FOOT_DIST = 0.5 -- meters below feet and horizontal radius for foot-contact confirmation when descending faster than -1 m/s
+local AIRBORNE_LAND_FOOT_DIST_SQ = AIRBORNE_LAND_FOOT_DIST * AIRBORNE_LAND_FOOT_DIST
+local airVehicleCache = {} -- controllableType -> boolean cache for aircraft detection
+
+local function isAirVehicleType(controllableType)
+    if type(controllableType) ~= "string" or controllableType == "" or controllableType == "?" then
+        return false
+    end
+    local cached = airVehicleCache[controllableType]
+    if cached ~= nil then
+        return cached
+    end
+    local lower = controllableType:lower()
+    local isAir = lower:find("airplane", 1, true) ~= nil
+        or lower:find("/veh_air_", 1, true) ~= nil
+        or lower:find("_paraspawn", 1, true) ~= nil
+    airVehicleCache[controllableType] = isAir
+    return isAir
+end
+
 Bot.__index = Bot
 
 -- A bot around player, a player made with PlayerManager:CreatePlayer.
@@ -67,12 +93,15 @@ function Bot:ResetLife()
     self.wantCrouch = false
     self.poseTimer = 0.0
     self.fall = nil
+    self.wasInAirVehicle = nil
+    self.airborne = nil
     self.build = nil
     self.idle = nil
     self.untrackedVehicle = nil
     self.shipBorneFrom = nil
     self.boatLandedAt = nil
     self.reviveStandWindow = nil
+    self.lastReviveStandWindow = 0.0
     self.planeGunner = nil
     self.calm = false
     self.wantsVehicle = math.random() < 0.35 -- (drawn once per life - Movement/Driving.lua)
@@ -97,6 +126,9 @@ end
 
 -- A new level: everything the bot carried from life to life is dropped, then a fresh start.
 function Bot:ForgetLevel()
+    for k in pairs(airVehicleCache) do
+        airVehicleCache[k] = nil
+    end
     Navigator.Reset(self) -- (cancels a pending search)
     Objectives.StopPushing(self)
     TankDeploys.Forget(self)
@@ -109,8 +141,8 @@ function Bot:ForgetLevel()
     -- (Clear any developer-test overrides so a mid-test map change never leaves a bot locked.)
     self.passive, self.buildTest, self.vehicleTestDrive = nil, nil, nil
     self.order = { kind = Config.DefaultOrder }
-    -- (The old map's: its last inside spot, a deploy on a gone spawner, Final Stand / Outpost / squad / plane state.)
-    self.bounds, self.tankDeploy, self.finalStand, self.outpostHold, self.squadLead, self.airborne = nil, nil, nil, nil, nil, nil
+    -- (The old map's: its last inside spot, a deploy on a gone spawner, Final Stand / Outpost / plane state.)
+    self.bounds, self.tankDeploy, self.finalStand, self.outpostHold, self.airborne = nil, nil, nil, nil, nil
     self.spawnedOnLevel = nil
     self:ResetLife()
 end
@@ -129,6 +161,15 @@ end
 
 function Bot:IsHoldingFire()
     return self.sentLevels ~= nil and self.sentLevels[EntryInputActionEnum.EIAFire] == 1
+end
+
+-- Same-soldier revive out of man-down (may not run ResetLife): clear active escape/input history and re-anchor.
+function Bot:OnRevived()
+    self.wantCrouch = false
+    self.lastReviveStandWindow = self.reviveStandWindow or 0.0
+    if Steering.OnRevive then
+        Steering.OnRevive(self)
+    end
 end
 
 -- Called from Player:Killed: release all inputs immediately and guard the killed soldier briefly in case the kill
@@ -239,9 +280,51 @@ function Bot:Update(deltaTime, soldier, alive)
     end
     local start = Perf.Start()
     local transform = soldier.worldTransform
-    -- Clear any infantry melee lock before any vehicle early-return path (Airborne, Flying, Driving/Riding).
+    -- Clear any infantry melee lock, foot path/request, or stale water-crossing/swim state before any vehicle
+    -- early-return path (Airborne, Flying, Driving/Riding).
     if self.player.inVehicle or self.flight or (self.drive and self.drive.phase ~= "walking" and self.drive.phase ~= "swimming") then
         Melee.Clear(self, false)
+        local nav = self.nav
+        local steer = self.steer
+        local w = steer and steer.water
+        local hasWater = w ~= nil and (w.crossing or w.swimming or (w.swimTime or 0) > 0 or w.exit ~= nil or w.lastDryY ~= nil)
+        if w then
+            w.swimming = false
+            w.swimTime = 0.0
+            w.lastDryY = nil
+            w.exit = nil
+            w.exitWetAt = nil
+            w.exitSurfaceY = nil
+        end
+        if steer then
+            steer.windowTimer = 0.0
+            steer.windowWall = nil
+            steer.windowKey = nil
+            steer.windowInfo = nil
+            steer.backtrackTimer = 0.0
+            steer.backtrackTo = nil
+            steer.backtrackFrom = nil
+            steer.backtrackIsCrumb = false
+            steer.backtrackWater = false
+            steer.backtrackStartX = nil
+            steer.backtrackStartZ = nil
+            steer.lastBacktrackCrumb = nil
+            steer.lastBacktrackFrom = nil
+            steer.lastBacktrackEndAt = -1e9
+            steer.swimBacktrackUntil = nil
+            steer.dropVaultTimer = 0.0
+            steer.dropVaultFailPos = nil
+            steer.dropVaultFailUntil = 0.0
+            steer.vaultHoldTimer = 0.0
+            steer.viewYawKnown = false
+            if Steering.ResetPhysicalProgress then
+                Steering.ResetPhysicalProgress(self)
+            end
+        end
+        if (nav and (nav.request ~= 0 or (nav.path and #nav.path > 0)
+            or nav.doorExit ~= nil or nav.areaBypass ~= nil or nav.dryApproachActive == true)) or hasWater then
+            Navigator.Reset(self)
+        end
     end
     -- In a vehicle (Movement/Driving.lua): a bot with no trip takes the vehicle over once listed, else gets out after 4 s.
     -- A paratroop plane (Airborne) is not a vehicle to drive or ride: the bot sits until it jumps.
@@ -251,15 +334,23 @@ function Bot:Update(deltaTime, soldier, alive)
         return
     end
     -- A plane it was deployed into (Movement/Flying.lua): its own controls, no ground route.
-    if self.flight and Flying.Update(self, deltaTime) then
-        clearCombatInputState(self)
-        Perf.Stop("driving", start)
-        self:ApplyInput()
-        return
+    if self.flight then
+        self.wasInAirVehicle = true
+        if Flying.Update(self, deltaTime) then
+            clearCombatInputState(self)
+            Perf.Stop("driving", start)
+            self:ApplyInput()
+            return
+        end
     end
     -- (A swim ashore - Driving's "swimming" - is on foot: combat first, as a walk to a vehicle.)
     if self.player.inVehicle or (self.drive and self.drive.phase ~= "walking" and self.drive.phase ~= "swimming") then
         clearCombatInputState(self)
+        local vehBefore = self.player.inVehicle and self.player.vehicle or nil
+        local vTypeBefore = vehBefore and vehBefore.isValid ~= false and vehBefore.controllableType or nil
+        if isAirVehicleType(vTypeBefore) then
+            self.wasInAirVehicle = true
+        end
         local goal = self:OrderGoal(transform, deltaTime)
         if not self.drive and self.player.inVehicle then
             if Driving.TakeOver(self) then
@@ -280,6 +371,17 @@ function Bot:Update(deltaTime, soldier, alive)
         local hull = self.drive and Vehicles.Find(self.drive.vehicleId)
         -- ("air" in a plane: they fly outside the soldiers' area - Bounds keeps its crews in their seats.)
         local air = hull and hull.type and hull.type:find("VEH_Airplane", 1, true) ~= nil
+        if self.player.inVehicle then
+            local veh = self.player.vehicle
+            local vType = veh and veh.isValid ~= false and veh.controllableType or nil
+            if air or isAirVehicleType(vType) then
+                self.wasInAirVehicle = true
+            elseif type(vType) == "string" and vType ~= "" and vType ~= "?" then
+                self.wasInAirVehicle = nil
+                self.fall = nil
+                self.airborne = nil
+            end
+        end
         Bounds.Update(self, hull and { trans = hull.position, forward = hull.forward or transform.forward, right = hull.right or transform.right } or transform,
             deltaTime, air and "air" or true)
         Perf.Stop("driving", start)
@@ -287,12 +389,27 @@ function Bot:Update(deltaTime, soldier, alive)
         return
     end
     self.steer.moveDecision = nil
+    local feet = transform.trans
+    if (self.reviveStandWindow or 0.0) > (self.lastReviveStandWindow or 0.0) then
+        if Steering.OnRevive then
+            Steering.OnRevive(self)
+        end
+    end
+    self.lastReviveStandWindow = self.reviveStandWindow or 0.0
+    if Steering.SettlePhysicalProgress then
+        Steering.SettlePhysicalProgress(self, soldier, feet)
+    end
+    local phys = self.steer and self.steer.phys
+    if phys then
+        local preMeleeLocked = Melee ~= nil and Melee.IsLocked ~= nil and Melee.IsLocked(self) == true
+        local preBuildBusy = Build ~= nil and Build.Busy ~= nil and Build.Busy(self) == true
+        phys.unwedgeBlocked = preMeleeLocked or preBuildBusy or (self.revive ~= nil and self.revive.started == true)
+    end
     start = Perf.Start()
     local goal = self:OrderGoal(transform, deltaTime)
     Perf.Stop("orderGoal", start)
     start = Perf.Start()
     local objectiveOrder = self.order.kind == "objective"
-    local feet = transform.trans
     -- Systems Combat.Update calls at fixed points of its own order.
     local owner = {
         -- A pouch / crate / own-pouch action, under way or new (UpdateGear): it has the bot for ~2 s.
@@ -300,7 +417,14 @@ function Bot:Update(deltaTime, soldier, alive)
             if self.bounds and self.bounds.outside then
                 return false
             end
+            local prevBlocked = phys and phys.unwedgeBlocked
+            if phys then
+                phys.unwedgeBlocked = true
+            end
             local busy = Supplies.Update(self, soldier, transform, alive, self.combat.targetVisible == true, deltaTime)
+            if not busy and phys then
+                phys.unwedgeBlocked = prevBlocked
+            end
             if busy and self.revive and not self.revive.started then
                 self.revive.stallSupplying = (self.revive.stallSupplying or 0) + deltaTime -- (Revive's stall reason)
             end
@@ -310,6 +434,9 @@ function Bot:Update(deltaTime, soldier, alive)
         -- a reviver in a firefight never arrives and the teammate bleeds out.
         reviveUnderFire = function()
             if self.bounds and self.bounds.outside then
+                if self.revive and self.revive.started then
+                    Revive.Reset(self)
+                end
                 return false
             end
             local r = self.revive
@@ -321,26 +448,56 @@ function Bot:Update(deltaTime, soldier, alive)
                 return false
             end
             r.stallUnderFire = (r.stallUnderFire or 0) + deltaTime
+            local prevBlocked = phys and phys.unwedgeBlocked
+            if phys then
+                phys.unwedgeBlocked = true
+            end
             if Revive.Update(self, soldier, transform, deltaTime) then
                 Stats.Add("reviveUnderFireTicks")
                 return true
+            end
+            if phys then
+                phys.unwedgeBlocked = prevBlocked
             end
             return false
         end,
         -- No enemy in view: to the downed teammate before the armed objective, a throw, the cover hold or the watch.
         revive = function()
             if self.bounds and self.bounds.outside then
+                if self.revive and self.revive.started then
+                    Revive.Reset(self)
+                end
                 return false
             end
-            if self.revive and Revive.Update(self, soldier, transform, deltaTime) then
-                Stats.Add("reviveFirstTicks")
-                return true
+            if self.revive then
+                local prevBlocked = phys and phys.unwedgeBlocked
+                if phys then
+                    phys.unwedgeBlocked = true
+                end
+                if Revive.Update(self, soldier, transform, deltaTime) then
+                    Stats.Add("reviveFirstTicks")
+                    return true
+                end
+                if phys then
+                    phys.unwedgeBlocked = prevBlocked
+                end
             end
             return false
         end,
         -- Rush: the hold at the button / the defuse run with an enemy in view; the armed own objective with none.
         commit = function()
-            return objectiveOrder and Objectives.Commit(self, transform, deltaTime, alive)
+            if not objectiveOrder then
+                return false
+            end
+            local prevBlocked = phys and phys.unwedgeBlocked
+            if phys then
+                phys.unwedgeBlocked = true
+            end
+            local ok = Objectives.Commit(self, transform, deltaTime, alive)
+            if not ok and phys then
+                phys.unwedgeBlocked = prevBlocked
+            end
+            return ok
         end,
     }
     -- A bot in a movement test (WindowTest) doesn't fight: it only walks its order.
@@ -357,6 +514,9 @@ function Bot:Update(deltaTime, soldier, alive)
     local branch
     local outside = Bounds.IsOutsideOnFoot(self)
     if outside and mode ~= "owned" then
+        if phys then
+            phys.unwedgeBlocked = true
+        end
         if (mode == "order" or mode == nil) and objectiveOrder and not self.passive and GameMode.HasSectors()
             and not GameMode.IsRushLike() and Sectors.UpdateRetreat(self, transform, deltaTime) then
             branch = "retreat"
@@ -371,18 +531,23 @@ function Bot:Update(deltaTime, soldier, alive)
         branch = combatGoal
         Stats.Add("movingTicks")
     elseif mode == "hold" then
+        if phys then
+            phys.unwedgeBlocked = true
+        end
         branch = "combat hold" -- (a fight or a watch: no stuck state is touched)
     elseif mode == "navigate" then
         branch = "combat navigate"
-        Navigator.NavigateTo(self, transform, combatGoal, deltaTime, sprint, true)
+        Navigator.NavigateTo(self, transform, combatGoal, deltaTime, sprint, true, self.combat)
         Stats.Add("movingTicks")
-    elseif objectiveOrder and not self.passive and (self.drive or self:TimedConsider(feet, goal))
+    elseif objectiveOrder and not self.passive
+        and (self.drive or (not (self.steer.water and self.steer.water.crossing) and self:TimedConsider(feet, goal)))
         and Driving.Update(self, transform, goal, deltaTime) then
-        -- Walking to a vehicle to drive or ride (Movement/Driving.lua).
+        -- Walking to a vehicle to drive or ride (Movement/Driving.lua), without cancelling an active water crossing.
         branch = "driving"
         Stats.Add("movingTicks")
-    elseif not self.passive and Supplies.SeekAmmo(self, soldier, transform, deltaTime) then
-        -- Low on ammo: to a supplier (Supplies.lua).
+    elseif not self.passive and not (self.steer.water and self.steer.water.crossing)
+        and Supplies.SeekAmmo(self, soldier, transform, deltaTime) then
+        -- Low on ammo: to a supplier (Supplies.lua), without cancelling an active water crossing.
         branch = "seek ammo"
         Stats.Add("movingTicks")
     elseif objectiveOrder then
@@ -396,16 +561,19 @@ function Bot:Update(deltaTime, soldier, alive)
         Perf.Stop("objectiveMove", objectiveStart) -- (TEST PERF: inside "movement"; its navigation also in "navigator")
     elseif goal then
         branch = "order"
-        Navigator.NavigateTo(self, transform, goal, deltaTime, true)
+        Navigator.NavigateTo(self, transform, goal, deltaTime, true, false, self.order)
         Stats.Add("movingTicks")
     else
         branch = "nothing"
     end
     -- Zero input can also mean a deliberate stop at the boundary or a steer that reached its exit.
     if not self.steer.moveDecision and not self.passive and not outside
-        and mode ~= "owned" and not Melee.IsLocked(self) and not (self.combat and self.combat.targetVisible)
+        and mode ~= "owned" and not Melee.IsLocked(self) and not (mode == "hold" and self.combat and self.combat.targetVisible)
         and math.abs(move.forward) + math.abs(move.strafe) <= SWIM_IDLE_INPUT
         and (self.steer.water.swimming or Water.InWater(feet.x, feet.y, feet.z)) then
+        if phys then
+            phys.unwedgeBlocked = true
+        end
         local escapeGoal = (self.nav and self.nav.goal) or goal or (self.bounds and self.bounds.lastInside) or feet
         Steering.Steer(self, transform, escapeGoal, deltaTime, true, false, nil)
         branch = "swim exit"
@@ -434,8 +602,37 @@ function Bot:Update(deltaTime, soldier, alive)
     start = Perf.Start()
     Combat.AfterMovement(self, soldier, deltaTime)
     Melee.ApplyInputLock(self, false)
+    local steer = self.steer
+    local doorJustActed = steer ~= nil and steer.doorActionAt ~= nil and Clock.now >= steer.doorActionAt
+        and (Clock.now - steer.doorActionAt) < 0.35
+    local sepYielded = self.separationYield ~= nil and Clock.now >= self.separationYield
+        and (Clock.now - self.separationYield) < 0.35
+    local meleeLocked = Melee ~= nil and Melee.IsLocked ~= nil and Melee.IsLocked(self) == true
+    local buildBusy = Build ~= nil and Build.Busy ~= nil and Build.Busy(self) == true
+    local unwedgeAllowed = not outside and mode ~= "owned" and mode ~= "hold"
+        and not meleeLocked and not self.action.interact
+        and not (self.revive and self.revive.started) and not buildBusy
+        and not (steer and steer.water and (steer.water.swimming or steer.water.crossing))
+        and not (self.nav and self.nav.doorExit ~= nil) and not doorJustActed
+        and not (self.fall and ((self.fall.time or 0.0) > 0.3 or self.fall.airborneExit == true))
+        and self.move.prone ~= true
+    if not unwedgeAllowed then
+        if Steering.CancelUnwedge then
+            Steering.CancelUnwedge(self, false)
+        end
+    elseif Steering.CheckUnwedgeConflict then
+        Steering.CheckUnwedgeConflict(self, transform)
+    end
     self:ApplyPose(soldier, deltaTime)
     self:ApplyInput()
+    if Steering.RecordExecutedMove then
+        local validFootMove = unwedgeAllowed and not sepYielded
+            and (steer == nil or (steer.trafficStuckStreak or 0) == 0)
+        Steering.RecordExecutedMove(self, soldier, transform, deltaTime, validFootMove, true, unwedgeAllowed)
+    end
+    if phys then
+        phys.unwedgeBlocked = false
+    end
     Perf.Stop("inputPose", start)
 end
 
@@ -560,6 +757,7 @@ function Bot:IsCalm()
         and not (self.antiTank and (self.antiTank.rocket or self.antiTank.lunge or self.antiTank.mine))
         and not Melee.IsLocked(self)
         and steer.windowTimer <= 0 and steer.dropVaultTimer <= 0 and (steer.vaultHoldTimer or 0) <= 0 and not steer.water.swimming and not self.passive
+        and not (steer.phys and steer.phys.unwedge and steer.phys.unwedge.active)
         and not self.flight and not self.player.inVehicle
         and not (self.drive and (self.drive.phase == "driving" or self.drive.phase == "riding" or self.drive.phase == "manning"))
         and not self.buildTest and not self.vehicleTestDrive
@@ -579,6 +777,9 @@ function Bot:ReleaseInput()
         end
     end
     self.wantCrouch = false
+    if Steering.CancelUnwedge then
+        Steering.CancelUnwedge(self)
+    end
     clearCombatInputState(self)
     if self.sentLevels and not self.inputReleased then
         -- Force a fresh EIAFire = 0 write on release transition even if cached state drifted.
@@ -601,8 +802,18 @@ function Bot:UpdateFall(transform, deltaTime)
         fall = { prevY = nil, time = 0.0, press = 0.0, retry = 0.0, tried = false }
         self.fall = fall
     end
+    if (self.airborne ~= nil or self.wasInAirVehicle == true) and not (self.player and self.player.inVehicle) then
+        -- External ejection or exit from an aircraft: keep airborne guard active until ground contact is confirmed.
+        self.airborne = nil
+        self.wasInAirVehicle = nil
+        fall.prevY = nil
+        fall.airborneExit = true
+        fall.contactTime = 0.0
+        fall.groundedTime = 0.0
+    end
     local feet = transform.trans
-    local speed = (fall.prevY and deltaTime > 1e-4) and (feet.y - fall.prevY) / deltaTime or 0.0
+    local hadPrev = fall.prevY ~= nil
+    local speed = (hadPrev and deltaTime > 1e-4) and (feet.y - fall.prevY) / deltaTime or 0.0
     fall.prevY = feet.y
     if speed >= -5.0 then
         fall.time = 0.0
@@ -611,8 +822,57 @@ function Bot:UpdateFall(transform, deltaTime)
         if speed > -1.0 then
             fall.tried = false -- landed (or floating on the parachute)
         end
+        if fall.airborneExit then
+            if hadPrev and speed > AIRBORNE_LAND_CONTACT_MIN_SPEED then
+                local slowFall = speed > -1.0
+                local maxGroundDist = slowFall and AIRBORNE_LAND_GROUND_DIST or AIRBORNE_LAND_FOOT_DIST
+                local maxGroundDistSq = slowFall and AIRBORNE_LAND_GROUND_DIST_SQ or AIRBORNE_LAND_FOOT_DIST_SQ
+                local from = feet + vector.create(0, 0.2, 0)
+                local nearGround = RaycastManager ~= nil and RaycastManager.RaycastHits ~= nil
+                    and RaycastManager:RaycastHits(FALL_FLAGS, from, feet - vector.create(0, maxGroundDist, 0), 0.98) ~= false
+                local onNavMesh = false
+                if not nearGround and NavMesh and NavMesh.IsAvailable and NavMesh:IsAvailable() and NavMesh.Snap then
+                    local snapped = NavMesh:Snap(feet)
+                    if snapped then
+                        local dx = snapped.x - feet.x
+                        local dz = snapped.z - feet.z
+                        onNavMesh = math.abs(snapped.y - feet.y) <= maxGroundDist
+                            and (dx * dx + dz * dz) <= maxGroundDistSq
+                    end
+                end
+                local inWater = slowFall and not nearGround and not onNavMesh and Water and Water.InWater
+                    and Water.InWater(feet.x, feet.y, feet.z) == true
+                if nearGround or onNavMesh or inWater then
+                    fall.contactTime = (fall.contactTime or 0.0) + deltaTime
+                    if fall.contactTime >= AIRBORNE_LAND_CONFIRM_TIME then
+                        fall.airborneExit = false
+                        fall.contactTime = 0.0
+                        fall.groundedTime = 0.0
+                    end
+                else
+                    fall.contactTime = 0.0
+                end
+                if fall.airborneExit then
+                    if math.abs(speed) < AIRBORNE_LAND_MAX_SPEED then
+                        fall.groundedTime = (fall.groundedTime or 0.0) + deltaTime
+                        if fall.groundedTime >= AIRBORNE_LAND_SETTLE_TIME then
+                            fall.airborneExit = false
+                            fall.contactTime = 0.0
+                            fall.groundedTime = 0.0
+                        end
+                    else
+                        fall.groundedTime = 0.0
+                    end
+                end
+            else
+                fall.contactTime = 0.0
+                fall.groundedTime = 0.0
+            end
+        end
         return
     end
+    fall.contactTime = 0.0
+    fall.groundedTime = 0.0
     fall.time += deltaTime
     local move = self.move
     local from = feet + vector.create(0, 0.2, 0)
@@ -647,6 +907,12 @@ function Bot:ApplyPose(soldier, deltaTime)
         return
     end
     self.reviveStandWindow = (self.reviveStandWindow or 0) - deltaTime
+    self.lastReviveStandWindow = math.max(self.reviveStandWindow, 0.0)
+    local u = self.steer and self.steer.phys and self.steer.phys.unwedge
+    if u and u.wantPoseEdge then
+        u.wantPoseEdge = false
+        self.poseTimer = 0.0
+    end
     self.poseTimer -= deltaTime
     if self.poseTimer > 0 then
         return

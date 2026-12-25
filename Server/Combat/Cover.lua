@@ -2,6 +2,7 @@
 -- front of it and peeks over it (waist-high) or side-steps round it (a corner), ducking to reload or when pressed.
 -- Done when pushed 2 m off it or after 15 s.
 
+local Clock = require('../Clock')
 local Log = require('../Log')
 local Stats = require('../Stats')
 local Aiming = require('Aiming')
@@ -23,10 +24,21 @@ local function hits(from, to)
     return RaycastManager:RaycastHits(FLAGS, from, to, PROBE_REACH) ~= false
 end
 
+local function checkReachable(from, to)
+    if not NavMesh or NavMesh.IsReachable == nil then
+        return true, false
+    end
+    local ok, onMesh = NavMesh:IsReachable(from, to)
+    if onMesh ~= true then
+        return true, false
+    end
+    return ok == true, true
+end
+
 -- Enemy-relative candidate rings spanning 2.0-7.8 m (RING_NEAR when the waist scan hit walls, RING_OPEN on open
 -- ground). Candidates are sorted nearest-first and capped at MAX_RAY_EVALS (14) on-mesh cover checks when the waist
 -- scan hit walls, #RING_OPEN (9) on open ground: 12 waist rays plus up to 28 two-ray cover checks (40 base ray segments;
--- up to ~96 in the worst case when corner-peek probes run).
+-- up to ~104 in the worst case when non-straight clearance and corner-peek probes run).
 local RING_NEAR = {
     { r = 2.0, a = 0.00 }, { r = 2.0, a = 1.25 }, { r = 2.0, a = -1.25 }, { r = 2.0, a = 2.60 },
     { r = 3.6, a = 0.45 }, { r = 3.6, a = -0.45 }, { r = 3.6, a = 1.85 }, { r = 3.6, a = -1.85 },
@@ -40,12 +52,22 @@ local RING_OPEN = {
 }
 local MAX_RAY_EVALS = 14 -- max on-mesh cover raycast checks (off-mesh snaps do not count toward this cap)
 local MAX_SNAPS = 22 -- max NavMesh snaps per search with walls (#RING_OPEN + 4 on open ground)
+local MAX_FALLBACK_RAY_EVALS = 4 -- max non-straight reachable-fallback clearance ray pairs per search
+local SIDE_SIGNS = { 1.0, -1.0 } -- left/right corner-peek step directions
 local DEDUP_DIST_SQ = 1.10 * 1.10
+local FALLBACK_REACH_MIN_DIST = 1.55 -- m min post-Snap distance for non-straight cover (above Rush.PushTo 1.5 m prune)
+local FALLBACK_REACH_MAX_DIST = 5.0 -- m max post-Snap distance for a reachable non-straight cover fallback
+local CLEARANCE_HEAD_Y = 1.5 -- m upper clearance ray height for non-straight cover fallback
+local CLEARANCE_WAIST_Y = 0.75 -- m lower clearance ray height for non-straight cover fallback
+local COVER_FAIL_BACKOFF = 12.0 -- s to avoid re-picking a timed-out cover spot
+local COVER_FAIL_RADIUS_SQ = 1.5 * 1.5 -- m^2 radius around a timed-out cover spot to skip
+local COVER_FAIL_MAX_DY = 1.5 -- m vertical tolerance around a timed-out cover spot to skip
+local COVER_TIMEOUT_COOLDOWN = 4.0 -- s minimum cooldown after a cover move times out
 
 -- Candidates: 0.7 m behind what waist-high rays in 12 enemy-aligned directions hit within 8 m, interleaved nearest-first
 -- with a balanced 4-radius enemy-relative ring, spatially deduplicated and capped at MAX_RAY_EVALS on-mesh checks.
 -- Returns spot, sideX, sideZ (unit side-step round a corner; 0, 0 for waist-high cover), or nil.
-local function find(feet, enemyChest)
+local function find(feet, enemyChest, failedSpot)
     local x, y, z = feet.x, feet.y, feet.z
     local ex, ez = enemyChest.x - x, enemyChest.z - z
     local el = math.max(math.sqrt(ex * ex + ez * ez), 1e-3)
@@ -80,7 +102,8 @@ local function find(feet, enemyChest)
     local rayLimit = wallHits > 0 and MAX_RAY_EVALS or #RING_OPEN
     local snapLimit = wallHits > 0 and MAX_SNAPS or (#RING_OPEN + 4)
     local tested = {}
-    local rayCount, snapCount = 0, 0
+    local rayCount, snapCount, fallbackRayCount = 0, 0, 0
+    local fallbackSpot, fallbackSideX, fallbackSideZ = nil, 0.0, 0.0
 
     for i = 1, #candidates do
         if rayCount >= rayLimit or snapCount >= snapLimit then
@@ -103,11 +126,15 @@ local function find(feet, enemyChest)
                 snapCount += 1
                 tested[#tested + 1] = { c.x, c.z }
                 local spot = NavMesh:Snap(vector.create(c.x, y, c.z))
+                local failedSkip = spot ~= nil and failedSpot ~= nil
+                    and (spot.x - failedSpot.x) ^ 2 + (spot.z - failedSpot.z) ^ 2 < COVER_FAIL_RADIUS_SQ
+                    and math.abs(spot.y - failedSpot.y) < COVER_FAIL_MAX_DY
                 if not spot or math.abs(spot.y - y) > 1.2 or (spot.x - c.x) ^ 2 + (spot.z - c.z) ^ 2 > 1.0
                     or Water.IsDeep(spot) then
                     Stats.Add("coverRejectOffMesh")
-                else
+                elseif not failedSkip then
                     rayCount += 1
+                    local spotDist = math.sqrt((spot.x - x) ^ 2 + (spot.z - z) ^ 2)
                     local sx, sy, sz = enemyChest.x - spot.x, enemyChest.y - (spot.y + 1.0), enemyChest.z - spot.z
                     local sl = math.max(math.sqrt(sx * sx + sz * sz), 1e-3)
                     local s3 = math.max(math.sqrt(sx * sx + sy * sy + sz * sz), 1e-3)
@@ -121,33 +148,59 @@ local function find(feet, enemyChest)
                         standEye, enemyChest, PROBE_REACH)
                     if inFront == false then
                         Stats.Add("coverRejectNoCover") -- nothing close in front: not cover
-                    elseif not NavMesh:CanGoStraight(feet, spot) then
-                        -- Check reachability before spending corner-peek raycasts on fenced or blocked spots.
-                        Stats.Add("coverRejectNotStraight")
                     else
-                        local sideX, sideZ = 0.0, 0.0
-                        local usable = overIt == false
-                        if not usable then
-                            -- A wall: a corner if a side-step of 1.2 m (across the line to the enemy) sees round it.
-                            for _, sign in ipairs({ 1.0, -1.0 }) do
-                                local px, pz = -sz / sl * sign, sx / sl * sign
-                                local stepEye = standEye + vector.create(px * 1.2, 0, pz * 1.2)
-                                if not hits(standEye, stepEye) and not hits(stepEye, enemyChest)
-                                    and NavMesh:CanGoStraight(spot, vector.create(stepEye.x, spot.y, stepEye.z)) then
-                                    sideX, sideZ, usable = px, pz, true
-                                    break
+                        local reachOk, reachKnown = checkReachable(feet, spot)
+                        if reachKnown and not reachOk then
+                            Stats.Add("coverRejectUnreachable")
+                        else
+                            local straight = NavMesh:CanGoStraight(feet, spot)
+                            local reachableFallback = not straight and not fallbackSpot
+                                and fallbackRayCount < MAX_FALLBACK_RAY_EVALS
+                                and spotDist >= FALLBACK_REACH_MIN_DIST and spotDist <= FALLBACK_REACH_MAX_DIST
+                                and reachKnown and reachOk
+                            if reachableFallback then
+                                fallbackRayCount += 1
+                                local headHit, waistHit = RaycastManager:RaycastHits(FLAGS,
+                                    feet + vector.create(0, CLEARANCE_HEAD_Y, 0), spot + vector.create(0, CLEARANCE_HEAD_Y, 0),
+                                    feet + vector.create(0, CLEARANCE_WAIST_Y, 0), spot + vector.create(0, CLEARANCE_WAIST_Y, 0), PROBE_REACH)
+                                reachableFallback = headHit == false and waistHit == false
+                            end
+                            if not straight and not reachableFallback then
+                                -- Check reachability before spending corner-peek raycasts on fenced or blocked spots.
+                                Stats.Add("coverRejectNotStraight")
+                            else
+                                local sideX, sideZ = 0.0, 0.0
+                                local usable = overIt == false
+                                if not usable then
+                                    -- A wall: a corner if a side-step of 1.2 m (across the line to the enemy) sees round it.
+                                    for si = 1, #SIDE_SIGNS do
+                                        local sign = SIDE_SIGNS[si]
+                                        local px, pz = -sz / sl * sign, sx / sl * sign
+                                        local stepEye = standEye + vector.create(px * 1.2, 0, pz * 1.2)
+                                        if not hits(standEye, stepEye) and not hits(stepEye, enemyChest)
+                                            and NavMesh:CanGoStraight(spot, vector.create(stepEye.x, spot.y, stepEye.z)) then
+                                            sideX, sideZ, usable = px, pz, true
+                                            break
+                                        end
+                                    end
+                                end
+                                if not usable then
+                                    Stats.Add("coverRejectNoPeek") -- can't see over it or round it
+                                elseif straight then
+                                    return spot, sideX, sideZ
+                                else
+                                    fallbackSpot, fallbackSideX, fallbackSideZ = spot, sideX, sideZ
                                 end
                             end
-                        end
-                        if not usable then
-                            Stats.Add("coverRejectNoPeek") -- can't see over it or round it
-                        else
-                            return spot, sideX, sideZ
                         end
                     end
                 end
             end
         end
+    end
+    if fallbackSpot then
+        Stats.Add("coverFoundReachable")
+        return fallbackSpot, fallbackSideX, fallbackSideZ
     end
     return nil
 end
@@ -173,7 +226,21 @@ end
 
 function Cover.NewState()
     return { active = false, cooldown = 0.0, spot = nil, sideX = 0.0, sideZ = 0.0, timer = 0.0, stay = 0.0, duck = 0.0, peek = 0.0,
-        forFight = false }
+        forFight = false, failedSpot = nil, failedUntil = 0.0 }
+end
+
+-- Shared timeout handler for both visible (Cover.Update) and lost-sight (Combat.Update) cover moves.
+function Cover.OnTimeout(bot)
+    local c = bot.cover
+    if not c then
+        return
+    end
+    c.active = false
+    c.failedSpot = c.spot
+    c.failedUntil = Clock.now + COVER_FAIL_BACKOFF
+    c.cooldown = math.max(c.cooldown, COVER_TIMEOUT_COOLDOWN)
+    Rush.StopPushing(bot)
+    Stats.Add("coverTimeouts")
 end
 
 -- Each fighting tick, after firing: overrides move and stance while it has cover. health 0..1; armed: an own Rush
@@ -181,6 +248,10 @@ end
 function Cover.Update(bot, combat, transform, target, aim, health, reloading, armed, deltaTime)
     local c = bot.cover
     c.cooldown -= deltaTime
+    if c.failedSpot and Clock.now >= (c.failedUntil or 0.0) then
+        c.failedSpot = nil
+        c.failedUntil = 0.0
+    end
     local feet = transform.trans
     local range = aim.distance
     local pressed = health < 0.6 or combat.suppression > 0.5
@@ -195,7 +266,7 @@ function Cover.Update(bot, combat, transform, target, aim, health, reloading, ar
             Stats.Add("coverEngageSearches")
         end
         local chest = target.position + vector.create(0, Perception.ChestHeight(target.pose), 0)
-        local spot, sideX, sideZ = find(feet, chest)
+        local spot, sideX, sideZ = find(feet, chest, c.failedSpot)
         if spot then
             Stats.Add("coverFound")
             if sideX ~= 0 or sideZ ~= 0 then
@@ -220,9 +291,7 @@ function Cover.Update(bot, combat, transform, target, aim, health, reloading, ar
         -- Getting there, still aimed at the enemy and firing (the move is short) - on the push's own path.
         c.timer -= deltaTime
         if c.timer <= 0 then
-            c.active = false
-            Rush.StopPushing(bot)
-            Stats.Add("coverTimeouts")
+            Cover.OnTimeout(bot)
         else
             Rush.PushTo(bot, transform, c.spot, deltaTime)
         end

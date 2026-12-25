@@ -131,7 +131,7 @@ local gatherChoice = {}   -- defender player id -> the urgent gun key it goes to
 local gatherCounts = {}   -- gun key -> living defenders whose pick it is (this refresh)
 local urgentSignature = "" -- the urgent gun keys, sorted, at the last refresh
 local splitLogAt = 0.0
-local retakes = {}        -- planted gun (Mcoms kind 2) key -> { gun, rally, armedAt, pushing, gathered }: the group retake
+local retakes = {}        -- planted gun (Mcoms kind 2) key -> { gun, rally, armedAt, pushing }: the group retake
 local takenSpots = {}     -- "gun key:team" -> { [player id] = spot }: the guard / hold spots taken (guardSpot's spacing)
 local entryTrails = {}    -- bomb key -> the way in (points a metre apart) of the first bot that reached it (fetch branch)
 local gunWeights = {}     -- live gun key -> 1 + attackers near it: the defenders' home-gun weights (defenderMove)
@@ -546,7 +546,7 @@ function Airborne.Update(deltaTime, alive)
                 local spot = vector.create(m.position.x + dx / length * RETAKE_RALLY_RADIUS, m.position.y + 1,
                     m.position.z + dz / length * RETAKE_RALLY_RADIUS)
                 local onMesh = NavMesh:Snap(spot)
-                r = { gun = m, rally = onMesh or spot, armedAt = Clock.now, pushing = false, gathered = 0 }
+                r = { gun = m, rally = onMesh or spot, armedAt = Clock.now, pushing = false }
                 retakes[m.key] = r
                 Stats.Add("retakeRallies")
                 Log.Limited("retake rally", string.format("airborne: gun [%.0f, %.0f] planted - retake rally at [%.0f, %.0f] (%d defenders within %d m)",
@@ -558,7 +558,6 @@ function Airborne.Update(deltaTime, alive)
                     gathered += 1
                 end
             end
-            r.gathered = gathered
             if not r.pushing and (gathered >= RETAKE_GROUP or Clock.now - r.armedAt >= RETAKE_LATEST) then
                 r.pushing = true
                 Stats.Add("retakePushes")
@@ -761,6 +760,16 @@ function Airborne.InPlane(bot, transform)
         bot.name, at.x, at.y, at.z, why, aboard, state.tries, tostring(left)))
     if left then
         bot.airborne = nil
+        local fall = bot.fall
+        if not fall then
+            fall = { prevY = nil, time = 0.0, press = 0.0, retry = 0.0, tried = false }
+            bot.fall = fall
+        else
+            fall.prevY = nil
+        end
+        fall.airborneExit = true
+        fall.contactTime = 0.0
+        fall.groundedTime = 0.0
     end
     return true
 end
@@ -1225,7 +1234,7 @@ local function attackerMove(bot, transform, deltaTime, alive)
         end
         o.escortBackOff = false
         if flat(spot, feet) > 3 then
-            Navigator.NavigateTo(bot, transform, spot, deltaTime, carrierDistance > 20)
+            Navigator.NavigateTo(bot, transform, spot, deltaTime, carrierDistance > 20, true, "airborneEscort")
         else
             Steering.Hold(bot)
         end

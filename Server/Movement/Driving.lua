@@ -121,11 +121,6 @@ local WAYPOINT_REACHED = 6.5
 local PROBE_TTL = 0.14         -- ~7 Hz cached obstacle probes (eliminates per-tick raycast churn)
 local PROBE_HEIGHT = 0.55      -- low bumper height catches 0.6 m bollards, barriers & curbs as well as walls
 local PROBE_START = 2.0        -- starts right at front/rear bumper rather than 3.0 m past it
-local PROBE_MIN_LEN = 5.5
-local PROBE_MAX_LEN = 12.0
-local LOOK_BASE = 5.5          -- m Pure-Pursuit minimum lookahead
-local LOOK_SPEED_GAIN = 0.90   -- s lookahead preview proportional to ground speed
-local LOOK_MAX = 14.5
 local STEER_KP = 1.75
 local STEER_KD = 0.20
 local AVOID_GAIN = 0.95
@@ -164,7 +159,12 @@ local abandoned = {}    -- vehicle id -> { at, position }: left stuck by its cre
 local postBarred = {}   -- gun post vehicle id -> Clock.now until which no bot takes it (refused, or idle)
 local man               -- (the gun post's gunner, defined with ride)
 local unloads = {}      -- watercraft id -> Clock.now its boat landed (its riders get out)
+local deckBound = {}    -- amphibian id -> Clock.now banned on an HQ ship deck (crew/riders get out without boatLandedAt)
+local voyageStarts = {} -- watercraft/amphibian id -> { from, at }: preserved across mid-voyage driver handovers
+local recentLandings = {} -- recent watercraft landing points ({ team, at, x, z }) for beachhead dispersion
 local laneClaims = {}   -- vehicleId -> { team, pos, goal, fighting, at } for macro multi-tank lane spreading
+-- Reusable forward-blocker buffer (mutated in place inside nearbyVehicleAvoidance to avoid per-tick allocations).
+local blockerBuf = {}
 -- Deck spots walled in all round, per map: an amphibian there is never taken and its spawner gets no bot deploys.
 -- A new one is only logged ("walled deck spot?"), checked by hand, then added here.
 local WALLED_RANGE = 15.0
@@ -176,7 +176,7 @@ local walled = {
 
 local NONE = {}
 local function walledMap()
-    local map = Game:GetMapName() or ""
+    local map = (Game and Game.GetMapName and Game:GetMapName()) or ""
     return walled[map:match("([^/]+)$") or map] or NONE
 end
 
@@ -206,16 +206,93 @@ local DEAD_STEER_TURN_CMD = 0.65 -- min steering command to run the dead-steerin
 local DEAD_STEER_WINDOW = 2.0 -- s of unresponsive steering before recalibrating or flipping axis
 local DEAD_STEER_MIN_SPEED = 0.8 -- m/s min speed for rolling dead-steering watchdog
 local DEAD_STEER_TRACKED_SPEED = 1.5 -- m/s min speed for moving tracked recalibration
-local HULL_TURN_BUSY_THRESHOLD = 0.1 -- min TankGun hull-turn demand that defers ground self-repair
-local REPAIR_CLOSE_THREAT_RANGE = 75.0 -- m target distance below which ground self-repair is blocked or aborted
-local STEEP_TRACKED_PITCH = 0.29 -- ~16.9 deg tracked hillside stall threshold
-local STEEP_WHEELED_PITCH = 0.26 -- ~15.1 deg wheeled hillside stall threshold
-local STEEP_TRACKED_STEP = 1.65 -- m ground rise ahead for tracked steep stall
-local STEEP_WHEELED_STEP = 1.50 -- m ground rise ahead for wheeled steep stall
-local SLOPE_PIVOT_MIN_THROTTLE = 0.38 -- min throttle for sharp tracked turn on >9 deg slope
+local DRIVE_OPT = {
+    PROBE_MIN_LEN = 5.5,
+    PROBE_MAX_LEN = 12.0,
+    LOOK_BASE = 5.5, -- m Pure-Pursuit minimum lookahead
+    LOOK_SPEED_GAIN = 0.90, -- s lookahead preview proportional to ground speed
+    LOOK_MAX = 14.5,
+    HULL_TURN_BUSY_THRESHOLD = 0.1, -- min TankGun hull-turn demand that defers ground self-repair
+    REPAIR_CLOSE_THREAT_RANGE = 75.0, -- m target distance below which ground self-repair is blocked or aborted
+    STEEP_TRACKED_PITCH = 0.29, -- ~16.9 deg post-stall tracked hillside diagnosis threshold
+    STEEP_WHEELED_PITCH = 0.26, -- ~15.1 deg post-stall wheeled hillside diagnosis threshold
+    STEEP_TRACKED_STEP = 1.65, -- m ground rise ahead for tracked steep stall
+    STEEP_WHEELED_STEP = 1.50, -- m ground rise ahead for wheeled steep stall
+    SLOPE_PIVOT_MIN_THROTTLE = 0.38, -- min throttle for sharp tracked turn on >9 deg slope
+    SLOPE_STALL_TRACKED_PITCH = 0.34, -- ~19.9 deg tracked hillside traction-stall trigger pitch
+    SLOPE_STALL_WHEELED_PITCH = 0.30, -- ~17.5 deg wheeled hillside traction-stall trigger pitch
+    SLOPE_STALL_WAIT = 0.60, -- s stalled on a steep hillside before contour K-turn (exceeds 2x 4 Hz Vehicles velocity EMA)
+    SLOPE_STALL_SPEED = 1.6, -- m/s max ground speed to count as stalled on a steep hillside
+    SLOPE_STALL_MIN_THROTTLE = 0.45, -- min prior-tick throttle command required to count as an uphill traction stall
+    SLOPE_TURN_CAP = 0.55, -- max turn command on open mild uphill grades to avoid tracked torque loss
+    CORNER_GRIP_TRACKED = 4.5, -- m/s^2 target lateral acceleration ceiling for tracked hulls
+    CORNER_GRIP_WHEELED = 5.2, -- m/s^2 target lateral acceleration ceiling for wheeled hulls
+    CORNER_TURN_FLOOR = 0.35, -- minimum turn magnitude kept when lateral-grip capping reduces a sharp steer
+    CONVOY_SAFE_GAP = 5.2, -- m static bumper spacing target behind friendly hulls
+    CONVOY_TTC_GAIN = 0.85, -- s closing-speed lead added to dynamic safe bumper gap
+    CONVOY_BACK_GAP = 4.2, -- m bumper gap below which a stopped or reversing friendly triggers backoff
+    CONVOY_OVERTAKE_GAP = 3.8, -- m minimum bumper gap required to steer around a stopped friendly
+    CONVOY_OVERTAKE_SIDE = 5.5, -- m minimum lateral clearance needed to overtake a stopped friendly
+    CONVOY_CLEAR_GAP = 5.2, -- m hysteretic exit gap for convoy backoff
+    CONVOY_BACK_DURATION = 1.15, -- s max continuous convoy backoff before reassessing
+    CONVOY_WAIT_MAX = 1.8, -- s max standstill behind a blocked friendly before K-turn and repath
+    CONVOY_PROGRESS_DIST = 1.5, -- m hull travel that resets convoy wait timer while overtaking
+    CONVOY_STAGNANT_SWAPS = 2, -- consecutive stationary-blocker swaps without CONVOY_PROGRESS_DIST before keeping wait timer
+    BLOCKED_WAIT_MAX = 2.0, -- s max progress pause behind a crewed vehicle ahead
+    VEH_REACHABLE_MAX_DY = 3.0, -- m max elevation offset for NavMesh:GetClosestReachable vehicle route redirect
+    VEH_REACHABLE_MAX_GOAL_DIST = 18.0, -- m max flat offset from goal for NavMesh:GetClosestReachable vehicle redirect
+    LANDING_SPREAD_MIN_DIST = 120.0, -- m min ship-to-goal span to fan out watercraft landings along the beach
+    LANDING_RECENT_TTL = 90.0, -- s lifetime of recent beach landing marks for dispersion scoring
+    LANDING_RECENT_RADIUS = 55.0, -- m repulsion radius between recent watercraft beach landings
+    LANDING_RECENT_PENALTY = 120.0, -- score penalty at 0 m separation from a recent landing
+    LANDING_MAX_RECENT = 24, -- max recent landing entries tracked across teams
+    BOAT_INLAND_PAD = 8.0, -- m inland dry-sand advance for landing craft so troops unload past deep surf
+    AMPHIB_INLAND_PAD = 18.0, -- m inland dry-sand advance for amphibious tanks
+    BOAT_CLOSE_UNLOAD = 7.0, -- m close-in boat unload distance when deep water meets a steep shore
+    BOAT_HULL_SNAP_MAX = 3.5, -- m max flat NavMesh snap drift to treat a boat hull or bow as touching dry shore
+    BOAT_MAX_SHORE_RISE = 2.2, -- m max height above water surface for a climbable shore snap (excludes sheer seawalls/cliffs)
+    BOAT_BOW_REACH = 7.5, -- m forward bow probe reach for Higgins craft grounded bow-first on a steep shore
+    BOAT_BOW_AGROUND_RANGE = 25.0, -- m max distance to landing point where a bow-grounded reverse triggers unload
+    BOAT_HIGH_SHORE_WAIT = 6.0, -- s persistent excessive landing height at close range before reselecting shore
+    BOAT_HIGH_SHORE_HOLD = 15.0, -- m hysteresis range keeping high-shore reselect timer running while reversing
+    BOAT_SHORE_PROBE_TTL = 0.25, -- s cache TTL for local dry-shore hull/bow snaps in boatCanUnload
+    LANDING_RETRY_COOLDOWN = 4.0, -- s backoff before re-probing coastline when all bearings were blocked
+    AMPHIB_WATER_PROG_PERIOD = 5.0, -- s progress window for an amphibious hull floating in clear open water
+    AMPHIB_WATER_DEPTH = 0.6, -- m min water depth to treat an amphibious hull as floating in open water
+    AMPHIB_WATER_MAX_PITCH = 0.18, -- ~10.2 deg max hull pitch for clear open-water floating grace
+    AMPHIB_WATER_MAX_STEP = 1.0, -- m max forward ground rise for clear open-water floating grace
+    AMPHIB_WATER_CREEP_TIME = 14.0, -- s stuck-timer base for water-mode creep checks (matches sailing)
+    AMPHIB_WATER_CREEP_MOVED = 2.5, -- m progress in a water window that exempts creep-stuck backoff
+    SAIL_HULL_WEIGHT = 0.65, -- hull-vs-velocity heading blend while sailing (reduces sideslip phase lag)
+    SAIL_STEER_KP_LOW = 1.15, -- proportional steering gain at low sailing speed (<= SAIL_KP_SPEED_LOW)
+    SAIL_STEER_KP_HIGH = 0.68, -- proportional steering gain at high planing speed (>= LOW + SPAN)
+    SAIL_KP_SPEED_LOW = 6.0, -- m/s speed where sailing Kp starts tapering down
+    SAIL_KP_SPEED_SPAN = 12.0, -- m/s speed span over which sailing Kp tapers to SAIL_STEER_KP_HIGH
+    SAIL_STEER_KD = 0.42, -- yaw-rate damping gain while sailing (brakes hull inertia before overshoot)
+    SAIL_DEADBAND = 0.035, -- rad (~2 deg) open-water heading deadband to ignore wave chop
+    SAIL_DEADBAND_AVOID = 0.05, -- max |activeAvoid| allowing open-water heading deadband
+    SAIL_TURN_RATE = 2.6, -- max rudder slew rate (/s) during open-water cruise
+    SAIL_SLEW_MAX_ERR = 0.70, -- rad (~40 deg) max heading error where rudder slew limit applies
+    SAIL_SLEW_MAX_AVOID = 0.35, -- max |activeAvoid| where rudder slew limit applies
+    YAW_RATE_CAP = 3.0, -- rad/s sanity clamp on measured hull yaw rate
+    SHIP_DECK_WALLED_RANGE = 25.0, -- m protection radius around walled HQ ship decks (matches VehicleTraps skip)
+    SHIP_DECK_START_RANGE = 60.0, -- m max distance from spawn to treat an unsailed amphibian over water as on deck
+    SHIP_DECK_MAX_HEIGHT = 8.0, -- m max height above water surface for an HQ ship deck
+}
+
+local LANDING_SPREAD_ANGLES = { 0.0, 0.16, -0.16, 0.32, -0.32 }
+local LANDING_FALLBACK_ANGLES = { 0.28, -0.28 }
+local DECK_HULL_ANGLES = { 0, 10, -10, 20, -20 }
+local DECK_AIM_ANGLES = { 0, 22.5, -22.5, 45, -45, 90, -90, 135, -135, 180 }
+local DECK_PROBE_REACHES = { 6, 9, 12, 16, 20, 24, 28, 34, 40, 46, 52 }
 
 function Driving.Reset()
-    claims, reservations, abandoned, postBarred, unloads, laneClaims, steerAxes, steerAxesByType, halfLenCache = {}, {}, {}, {}, {}, {}, {}, {}, {}
+    claims, reservations, abandoned, postBarred, unloads, deckBound, voyageStarts = {}, {}, {}, {}, {}, {}, {}
+    recentLandings, laneClaims, steerAxes, steerAxesByType, halfLenCache = {}, {}, {}, {}, {}
+    table.clear(blockerBuf)
+    enemyCache.at = -1e9
+    enemyCache.byTeam[1] = {}
+    enemyCache.byTeam[2] = {}
     enemyPlaneCache.at = -1e9
     enemyPlaneCache.byTeam[1] = false
     enemyPlaneCache.byTeam[2] = false
@@ -258,6 +335,10 @@ local SWIM_GIVE_UP = 420.0 -- (long swims of 500 m+ at ~2 m/s)
 local SURF_RESWIM_COOLDOWN = 4.0 -- s after landing ashore before a failed/partial route may re-enter surfReswim
 local SURF_RESWIM_MIN_DIST = 6.0 -- m a surfReswim must travel from its start before landing at the point
 local SURF_RESWIM_MIN_TIME = 2.0 -- s a surfReswim runs before dryOnMesh may declare it landed again
+local SURF_RESWIM_MAX_RETRIES = 2 -- max consecutive surfReswim / waterBailSaved attempts without >= 6 m progress
+local DECK_FAIL_COOLDOWN = 15.0 -- s before retrying a deck-edge probe after a vehicle-blocked ramp timeout
+local DECK_FAIL_MAX_STREAK = 3 -- max consecutive vehicle-blocked deck aborts before capping retry cooldown
+local DECK_FAIL_MOVE_DIST = 15.0 -- m moved from a wall-failed deck-edge spot before another deck-edge probe is allowed
 
 -- A hull at the water surface (origin 4.5 m under to 2.8 m over it): afloat. Ocean swells can dip an LVT 3+ m in a
 -- trough OR heave it 2+ m on a wave crest while still far out at sea. (Not by navmesh: a flooded well deck has navmesh.)
@@ -283,8 +364,233 @@ end
 
 -- True when an amphibian is on walkable dry or shallow beach NavMesh (shared by ashore and reswim checks so the two
 -- thresholds do not overlap into a tick-by-tick surfReswim/ashore loop).
-local function isDryOnMesh(position, waterSurf, waterDepth)
-    return onLand(position) and (not waterSurf or (waterDepth < 0.7 and position.y >= waterSurf - 0.35))
+local function isDryOnMesh(position, waterSurf, waterDepth, dryLand)
+    if dryLand == nil then
+        dryLand = onLand(position)
+    end
+    return dryLand and (not waterSurf or (waterDepth < 0.7 and position.y >= waterSurf - 0.35))
+end
+
+local function outsideCombatArea(pos, team)
+    if not team then
+        return false
+    end
+    if Game and Game.IsOutsideCombatArea then
+        return Game:IsOutsideCombatArea(pos, team) == true
+    end
+    return Bounds and Bounds.IsOutside and Bounds.IsOutside(pos, team) == true or false
+end
+
+-- True when walkable dry NavMesh exists within maxFlat metres horizontally of pos (unlike Water.OnLand, rejects
+-- distant shoreline snaps from deep offshore water).
+local function nearDryMesh(pos, waterSurf, maxFlat, team)
+    local snap = NavMesh:Snap(vector.create(pos.x, (waterSurf or pos.y) + 1.5, pos.z))
+    if not snap then
+        return false
+    end
+    local dx, dz = snap.x - pos.x, snap.z - pos.z
+    if dx * dx + dz * dz > maxFlat * maxFlat then
+        return false
+    end
+    if waterSurf and (snap.y < waterSurf - 0.5 or snap.y > waterSurf + DRIVE_OPT.BOAT_MAX_SHORE_RISE) then
+        return false
+    end
+    if Water.IsDeep(snap) then
+        return false
+    end
+    if outsideCombatArea(snap, team) then
+        return false
+    end
+    return true
+end
+
+local function clearLandingState(d)
+    d.landing, d.landingGoal, d.landingValid, d.landingRetryAt = nil, nil, nil, nil
+    d.highLanding, d.highLandingGoal, d.closeTooHighSince = nil, nil, nil
+    d.nearDryAt, d.nearDryHull, d.nearDryBow, d.nearDryTargetBow, d.nearDryCheckedBow, d.nearDryX, d.nearDryZ, d.nearDryTeam = nil, nil, nil, nil, nil, nil, nil, nil
+    d.holdingClosest = false
+end
+
+local function canSurfReswimRetry(d, position)
+    local origin = d.surfReswimOrigin
+    if origin then
+        local dx = position.x - origin.x
+        local dz = position.z - origin.z
+        if dx * dx + dz * dz >= SURF_RESWIM_MIN_DIST * SURF_RESWIM_MIN_DIST then
+            d.surfReswimTries = 0
+            d.surfReswimOrigin = nil
+        end
+    end
+    return (d.surfReswimTries or 0) < SURF_RESWIM_MAX_RETRIES
+end
+
+local function canDeckSail(d, position)
+    local failedPos = d.deckFailedPos
+    if failedPos then
+        local dx = position.x - failedPos.x
+        local dz = position.z - failedPos.z
+        return (dx * dx + dz * dz) >= DECK_FAIL_MOVE_DIST * DECK_FAIL_MOVE_DIST
+    end
+    if d.deckFailedAt ~= nil then
+        local cd = DECK_FAIL_COOLDOWN * math.min(DECK_FAIL_MAX_STREAK, math.max(1, d.deckFailStreak or 1))
+        return Clock.now - d.deckFailedAt >= cd
+    end
+    return true
+end
+
+-- Unload check for non-amphibious landing craft: requires local hull shallow/dry ground or close approach rather than
+-- distant Water.OnLand snaps, and detects bow-grounded craft stopped on a steep drop-off after their first reverse.
+local function boatCanUnload(position, fwdX, fwdZ, landing, toLanding, waterSurf, waterDepth, d, awayFromShip, floating, team)
+    if not d.sailed or not awayFromShip then
+        d.closeTooHighSince = nil
+        return false, false, false
+    end
+    if outsideCombatArea(position, team) then
+        if landing and d.landingValid ~= false and outsideCombatArea(landing, team) then
+            d.highLanding, d.highLandingGoal = landing, d.landingGoal
+            d.landingValid = false
+            d.landingRetryAt = Clock.now
+        end
+        d.closeTooHighSince = nil
+        return false, false, false
+    end
+    if floating and toLanding >= 45 and d.reverseCount < 1 and waterSurf ~= nil and waterDepth >= 2.2 then
+        d.closeTooHighSince = nil
+        d.nearDryAt, d.nearDryHull, d.nearDryBow, d.nearDryTargetBow, d.nearDryCheckedBow, d.nearDryTeam = nil, false, false, false, false, nil
+        return false, false, false
+    end
+    local needHullProbe = (waterSurf ~= nil and waterDepth >= 1.2) or d.reverseCount >= 1
+    local needBowProbe = d.reverseCount >= 1 and toLanding < DRIVE_OPT.BOAT_BOW_AGROUND_RANGE
+    local hullOnMesh = false
+    local realBowGrounded = false
+    local targetBowGrounded = false
+    if needHullProbe or needBowProbe then
+        local movedSq = (d.nearDryX and d.nearDryZ)
+            and ((position.x - d.nearDryX) ^ 2 + (position.z - d.nearDryZ) ^ 2) or math.huge
+        -- Re-verify any cached positive shore hit live before it can authorize an unload (atPoint, ashore, or aground),
+        -- while keeping the short cooldown for negative misses on offshore approaches.
+        local reverifyPositive = (needHullProbe and d.nearDryHull == true
+                and (toLanding < LANDED
+                    or (not floating and (not waterSurf or position.y >= waterSurf - 0.5))
+                    or d.reverseCount >= 1))
+            or (needBowProbe and (d.nearDryBow == true or d.nearDryTargetBow == true))
+        local cacheValid = d.nearDryAt ~= nil
+            and Clock.now >= d.nearDryAt
+            and (Clock.now - d.nearDryAt) < DRIVE_OPT.BOAT_SHORE_PROBE_TTL
+            and movedSq < 4.0
+            and d.nearDryTeam == team
+            and (not needBowProbe or d.nearDryCheckedBow == true)
+            and not reverifyPositive
+        if cacheValid then
+            hullOnMesh = d.nearDryHull == true
+            realBowGrounded = needBowProbe and (d.nearDryBow == true) or false
+            targetBowGrounded = needBowProbe and (d.nearDryTargetBow == true) or false
+        else
+            if needHullProbe then
+                hullOnMesh = nearDryMesh(position, waterSurf, DRIVE_OPT.BOAT_HULL_SNAP_MAX, team)
+            end
+            if needBowProbe then
+                local reach = DRIVE_OPT.BOAT_BOW_REACH
+                local bow = vector.create(position.x + fwdX * reach, position.y, position.z + fwdZ * reach)
+                realBowGrounded = nearDryMesh(bow, waterSurf, DRIVE_OPT.BOAT_HULL_SNAP_MAX, team)
+                if not realBowGrounded and landing and toLanding > 0.5 then
+                    local ux, uz = (landing.x - position.x) / toLanding, (landing.z - position.z) / toLanding
+                    local aimBow = vector.create(position.x + ux * reach, position.y, position.z + uz * reach)
+                    targetBowGrounded = nearDryMesh(aimBow, waterSurf, DRIVE_OPT.BOAT_HULL_SNAP_MAX, team)
+                end
+            end
+            d.nearDryAt = Clock.now
+            d.nearDryX, d.nearDryZ = position.x, position.z
+            d.nearDryHull = hullOnMesh
+            d.nearDryBow = realBowGrounded
+            d.nearDryTargetBow = targetBowGrounded
+            d.nearDryCheckedBow = needBowProbe
+            d.nearDryTeam = team
+        end
+    end
+    local landingOOB = landing ~= nil and outsideCombatArea(landing, team)
+    if landingOOB and d.landingValid ~= false then
+        d.highLanding, d.highLandingGoal = landing, d.landingGoal
+        d.landingValid = false
+        d.landingRetryAt = Clock.now
+        d.closeTooHighSince = nil
+    end
+    local landingUsable = landing ~= nil and d.landingValid ~= false and not landingOOB
+    local landingApproachOOB = false
+    if landingUsable and ((d.reverseCount >= 1 and toLanding < 45) or toLanding < LANDED) then
+        local mid = vector.create((position.x + landing.x) * 0.5, (position.y + landing.y) * 0.5, (position.z + landing.z) * 0.5)
+        local bowReach = math.min(toLanding, DRIVE_OPT.BOAT_BOW_REACH)
+        local fwdBow = vector.create(position.x + fwdX * bowReach, position.y, position.z + fwdZ * bowReach)
+        landingApproachOOB = outsideCombatArea(mid, team) or outsideCombatArea(fwdBow, team)
+    end
+    local boatShallow = (not waterSurf) or waterDepth < 1.2 or hullOnMesh
+    local ashore = (not floating) and boatShallow and (not waterSurf or position.y >= waterSurf - 0.5)
+    local aground = d.reverseCount >= 1
+        and (hullOnMesh or realBowGrounded
+            or (landingUsable and not landingApproachOOB
+                and (targetBowGrounded or (toLanding < 45 and (not waterSurf or waterDepth < 2.2)))))
+    local closeSafe = false
+    local closeTooHigh = false
+    local holdTooHigh = false
+    if not boatShallow and d.landingValid ~= false and landing and not landingOOB then
+        local inClose = toLanding < DRIVE_OPT.BOAT_CLOSE_UNLOAD
+        local inHold = not inClose and d.closeTooHighSince ~= nil and toLanding < DRIVE_OPT.BOAT_HIGH_SHORE_HOLD
+        if inClose or inHold then
+            local landSurf = Water.Surface(landing) or waterSurf
+            local heightOk = (not landSurf) or landing.y <= landSurf + DRIVE_OPT.BOAT_MAX_SHORE_RISE
+            if inClose then
+                closeSafe = heightOk
+                closeTooHigh = not heightOk
+            elseif not heightOk then
+                holdTooHigh = true
+            end
+        end
+    end
+    if closeTooHigh or holdTooHigh then
+        d.closeTooHighSince = d.closeTooHighSince or Clock.now
+        if Clock.now - d.closeTooHighSince >= DRIVE_OPT.BOAT_HIGH_SHORE_WAIT then
+            d.highLanding, d.highLandingGoal = landing, d.landingGoal
+            d.landingValid = false
+            d.landingRetryAt = Clock.now
+            d.closeTooHighSince = nil
+        end
+    else
+        d.closeTooHighSince = nil
+    end
+    local atPoint = landingUsable and not landingApproachOOB and toLanding < LANDED and (boatShallow or closeSafe)
+    return ashore or atPoint or aground, ashore, atPoint
+end
+
+local function validLanding(cand, goal, team)
+    if not cand then
+        return false
+    end
+    local candSurf = Water.Surface(cand)
+    if candSurf and cand.y > candSurf + DRIVE_OPT.BOAT_MAX_SHORE_RISE then
+        return false
+    end
+    if outsideCombatArea(cand, team) then
+        return false
+    end
+    if NavMesh and NavMesh.IsReachable then
+        local ok, onMesh = NavMesh:IsReachable(cand, goal)
+        if onMesh == true and not ok then
+            return false
+        end
+    end
+    return true
+end
+
+local function sampleShorePoint(from, ux, uz, t, surface)
+    local x, z = from.x + ux * t, from.z + uz * t
+    local snap = NavMesh:Snap(vector.create(x, surface + 3, z))
+    local land = false
+    if snap and math.abs(snap.x - x) < 1 and math.abs(snap.z - z) < 1 then
+        local riseBase = Water.Surface(snap) or surface
+        land = snap.y > riseBase - 0.5 and snap.y <= riseBase + DRIVE_OPT.BOAT_MAX_SHORE_RISE
+            and not Water.IsDeep(snap)
+    end
+    return snap, land, x, z
 end
 
 -- Scans one bearing (ux, uz) from `from` out to `maxDist` for the first walkable beach past deep water
@@ -295,13 +601,12 @@ local function scanLandingRay(from, ux, uz, maxDist, surface, minDistance, lastS
     local crossedWater = alreadyInWater == true
     local shore = nil
     local shoreT = nil
+    local minDist = minDistance or 0
     local avoidR2 = avoidFrom and (SWIM_SHIP_RANGE * SWIM_SHIP_RANGE) or 0
     for t = crossedWater and 4 or 8, maxDist, 6 do
-        local x, z = from.x + ux * t, from.z + uz * t
-        local snap = NavMesh:Snap(vector.create(x, surface + 3, z))
-        local land = snap and math.abs(snap.x - x) < 1 and math.abs(snap.z - z) < 1 and snap.y > surface - 0.5 and not Water.IsDeep(snap)
+        local snap, land, x, z = sampleShorePoint(from, ux, uz, t, surface)
         local nearShip = avoidFrom ~= nil and land and ((snap.x - avoidFrom.x) ^ 2 + (snap.z - avoidFrom.z) ^ 2 < avoidR2)
-        if land and not nearShip and crossedWater and not shore and t >= (minDistance or 0) then
+        if land and not nearShip and crossedWater and not shore and t >= minDist then
             shore, shoreT = snap, t
             if not lastShore then
                 break
@@ -313,20 +618,27 @@ local function scanLandingRay(from, ux, uz, maxDist, surface, minDistance, lastS
         end
     end
     if shore and inlandPad and inlandPad > 0 and shoreT then
+        local capInlandRise = inlandPad <= DRIVE_OPT.BOAT_INLAND_PAD
         local best = shore
         local prevY = shore.y
-        for step = 6, inlandPad, 6 do
-            local tt = shoreT + step
+        for istep = 6, inlandPad, 6 do
+            local tt = shoreT + istep
             if tt > maxDist then
                 break
             end
             local ix, iz = from.x + ux * tt, from.z + uz * tt
             local isnap = NavMesh:Snap(vector.create(ix, prevY + 3, iz))
             if isnap and math.abs(isnap.x - ix) < 1.5 and math.abs(isnap.z - iz) < 1.5
-                and isnap.y > surface + 0.35 and (isnap.y - prevY) < 2.6
-                and Water.Depth(isnap.x, surface, isnap.z) < 0.3 then
-                best = isnap
-                prevY = isnap.y
+                and isnap.y > surface + 0.35 and (isnap.y - prevY) < 2.6 then
+                local iSurf = Water.Surface(isnap)
+                local riseBase = capInlandRise and (iSurf or surface) or iSurf
+                if (not riseBase or isnap.y <= riseBase + DRIVE_OPT.BOAT_MAX_SHORE_RISE)
+                    and Water.Depth(isnap.x, surface, isnap.z) < 0.3 then
+                    best = isnap
+                    prevY = isnap.y
+                else
+                    break
+                end
             else
                 break
             end
@@ -336,30 +648,145 @@ local function scanLandingRay(from, ux, uz, maxDist, surface, minDistance, lastS
     return shore
 end
 
+-- Evaluates one coastline bearing for landingPoint without per-call closure allocation.
+-- Returns (candidateOrNil, score, fastExit, rejectedByValidation).
+local function scoreLandingBearing(from, goal, ux, uz, ang, maxDist, length, surface, minDistance, lastShore, avoidFrom, pad, alreadyInWater, spreadTeam, allowFastExit)
+    local c, s = math.cos(ang), math.sin(ang)
+    local bx, bz = ux * c - uz * s, ux * s + uz * c
+    local cand = scanLandingRay(from, bx, bz, maxDist, surface, minDistance, lastShore, avoidFrom, pad, alreadyInWater)
+    if not cand then
+        return nil, math.huge, false, false
+    end
+    if not validLanding(cand, goal, spreadTeam) then
+        return nil, math.huge, false, true
+    end
+    local crowdPen = 0.0
+    for i = 1, #recentLandings do
+        local rec = recentLandings[i]
+        if rec.team == spreadTeam then
+            local d = math.sqrt((cand.x - rec.x) ^ 2 + (cand.z - rec.z) ^ 2)
+            if d < DRIVE_OPT.LANDING_RECENT_RADIUS then
+                crowdPen += DRIVE_OPT.LANDING_RECENT_PENALTY * (1.0 - d / DRIVE_OPT.LANDING_RECENT_RADIUS)
+            end
+        end
+    end
+    local distGoal = math.sqrt((cand.x - goal.x) ^ 2 + (cand.z - goal.z) ^ 2)
+    if allowFastExit and crowdPen == 0.0 and distGoal <= length * 0.65 then
+        return cand, 0.0, true, false
+    end
+    local score = distGoal * 0.25 + crowdPen + math.abs(ang) * 20.0
+    return cand, score, false, false
+end
+
 -- Where a watercraft at `from` lands for `goal`: the first navmesh ground on the line to it after deep water (not the
 -- ship's own deck), falling back to +-16 deg bearings if a coastal cliff blocks the straight line, else the goal.
-local function landingPoint(from, goal, minDistance, lastShore, avoidFrom, inlandPad, alreadyInWater)
+-- For open-water ship assaults (spreadTeam set and span >= LANDING_SPREAD_MIN_DIST), fans bearings across the legal
+-- reachable coastline and avoids recently chosen landing spots so successive boats do not stack on one killbox.
+local function landingPoint(from, goal, minDistance, lastShore, avoidFrom, inlandPad, alreadyInWater, spreadTeam, spreadId)
     local dx, dz = goal.x - from.x, goal.z - from.z
     local length = math.sqrt(dx * dx + dz * dz)
     if length < 1 then
-        return goal
+        return goal, false
     end
     local surface = Water.Surface(from) or from.y
     local ux, uz = dx / length, dz / length
     local maxDist = math.min(length, 800)
+    if spreadTeam ~= nil then
+        local pad = inlandPad or DRIVE_OPT.BOAT_INLAND_PAD
+        local rejectedAny = false
+        if length >= DRIVE_OPT.LANDING_SPREAD_MIN_DIST then
+            for i = #recentLandings, 1, -1 do
+                if Clock.now - recentLandings[i].at >= DRIVE_OPT.LANDING_RECENT_TTL then
+                    table.remove(recentLandings, i)
+                end
+            end
+            local count = #LANDING_SPREAD_ANGLES
+            local startIdx = ((spreadId or 0) % count) + 1
+            local bestShore, bestScore, bestAng = nil, math.huge, 0.0
+            for step = 0, count - 1 do
+                local idx = ((startIdx - 1 + step) % count) + 1
+                local ang = LANDING_SPREAD_ANGLES[idx]
+                local cand, score, fastExit, rejected = scoreLandingBearing(
+                    from, goal, ux, uz, ang, maxDist, length, surface, minDistance, lastShore, avoidFrom, pad, alreadyInWater, spreadTeam, step == 0
+                )
+                if rejected then
+                    rejectedAny = true
+                elseif cand then
+                    if fastExit then
+                        bestShore, bestAng = cand, ang
+                        break
+                    elseif score < bestScore then
+                        bestShore, bestScore, bestAng = cand, score, ang
+                    end
+                end
+            end
+            if not bestShore then
+                for i = 1, #LANDING_FALLBACK_ANGLES do
+                    local ang = LANDING_FALLBACK_ANGLES[i]
+                    local cand, score, _, rejected = scoreLandingBearing(
+                        from, goal, ux, uz, ang, maxDist, length, surface, minDistance, lastShore, avoidFrom, pad, alreadyInWater, spreadTeam, false
+                    )
+                    if rejected then
+                        rejectedAny = true
+                    elseif cand and score < bestScore then
+                        bestShore, bestScore, bestAng = cand, score, ang
+                    end
+                end
+            end
+            if bestShore then
+                if #recentLandings >= DRIVE_OPT.LANDING_MAX_RECENT then
+                    table.remove(recentLandings, 1)
+                end
+                recentLandings[#recentLandings + 1] = { team = spreadTeam, at = Clock.now, x = bestShore.x, z = bestShore.z }
+                if bestAng ~= 0.0 then
+                    Stats.Add("boatLandingSpread")
+                end
+                return bestShore, true
+            end
+            if not rejectedAny and not outsideCombatArea(goal, spreadTeam) then
+                return goal, false
+            end
+            return nil, false
+        end
+        -- Short-range approach (< LANDING_SPREAD_MIN_DIST): skip coastline dispersion but still validate combat area
+        -- and reachability across the straight line and +-16 deg fallback bearings before confirming a landing shore.
+        local shortShore = scanLandingRay(from, ux, uz, maxDist, surface, minDistance, lastShore, avoidFrom, pad, alreadyInWater)
+        if shortShore then
+            if validLanding(shortShore, goal, spreadTeam) then
+                return shortShore, true
+            end
+            rejectedAny = true
+        end
+        for i = 1, #LANDING_FALLBACK_ANGLES do
+            local ang = LANDING_FALLBACK_ANGLES[i]
+            local c, s = math.cos(ang), math.sin(ang)
+            local alt = scanLandingRay(from, ux * c - uz * s, ux * s + uz * c, maxDist, surface, minDistance, lastShore, avoidFrom, pad, alreadyInWater)
+            if alt then
+                if validLanding(alt, goal, spreadTeam) then
+                    return alt, true
+                end
+                rejectedAny = true
+            end
+        end
+        if not rejectedAny and not outsideCombatArea(goal, spreadTeam) then
+            return goal, false
+        end
+        return nil, false
+    end
     local shore = scanLandingRay(from, ux, uz, maxDist, surface, minDistance, lastShore, avoidFrom, inlandPad, alreadyInWater)
     if shore then
-        return shore
+        return shore, true
     end
     -- Straight line hit a cliff or had no beach: try +-16 deg fan bearings to find the nearest walkable beach.
-    for _, ang in ipairs({ 0.28, -0.28 }) do
+    for i = 1, #LANDING_FALLBACK_ANGLES do
+        local ang = LANDING_FALLBACK_ANGLES[i]
         local c, s = math.cos(ang), math.sin(ang)
         local alt = scanLandingRay(from, ux * c - uz * s, ux * s + uz * c, maxDist, surface, minDistance, lastShore, avoidFrom, inlandPad, alreadyInWater)
         if alt then
-            return alt
+            return alt, true
         end
     end
-    return goal
+    return goal, false
 end
 
 
@@ -382,8 +809,11 @@ end
 -- A trip's route search still under way: cancelled, or the native job stays queued until the level ends.
 local function cancelRoute(d)
     if d and (d.request or 0) ~= 0 then
-        NavMesh:CancelPath(d.request)
+        if NavMesh and NavMesh.CancelPath then
+            NavMesh:CancelPath(d.request)
+        end
         d.request = 0
+        d.requestGoal = nil
     end
 end
 
@@ -457,7 +887,7 @@ local function newTrip(vehicleId, entity, controllableType, seat, goal, phase)
     local d = { vehicleId = vehicleId, vehicle = entity, seat = seat, goal = goal, phase = phase, walkTime = 0.0,
         typeName = "?", tracked = false, heavyTank = false, longWheeled = false, watercraft = false, amphibious = false,
         inTime = 0.0, request = 0, path = nil, waypoint = 1, repathTimer = 0.0, traceTimer = 0.0,
-        progressTimer = 0.0, progressMark = nil, reverseTimer = 0.0, pivotTimer = 0.0, reverseTurn = 1.0, reverseCount = 0,
+        progressTimer = 0.0, progressMark = nil, waterProgGrace = false, reverseTimer = 0.0, pivotTimer = 0.0, reverseTurn = 1.0, reverseCount = 0,
         blockedWait = 0.0, stuckTimer = 0.0, bestGoal = nil, goalMark = nil, markWaypoint = 1,
         crew = false, holdTimer = 0.0, holds = 0 }
     applyTripType(d, controllableType)
@@ -537,6 +967,7 @@ applySteering = function(bot, d, v, deltaTime, stop)
         and not stop
         and not VehicleRepair.IsRepairing(v.id)
         and (d.reverseTimer or 0) <= 0 and (d.pivotTimer or 0) <= 0
+        and (d.convoyBackTimer or 0) <= 0 and (d.convoyWaitTimer or 0) <= 0 and not d.convoyEscalate
         and (d.reverseCount or 0) == 0 and (d.stuckTimer or 0) < 4.0
     if not canCalibrate then
         d.calPhase = 0
@@ -699,6 +1130,10 @@ local function wedged(v)
     return left ~= nil and Clock.now - left.at < 300 and flat(v.position, left.position) < 5
 end
 
+local function boatRetired(vehicleId)
+    return unloads[vehicleId] ~= nil or deckBound[vehicleId] ~= nil
+end
+
 -- Picks a friendly non-full watercraft still at sea / on the HQ ship (never an inland fighting LVT or beached boat)
 -- so ship-borne bots respawn directly into BOTH landing craft (packed 8/8) AND amphibious tanks (LVTs) instead of
 -- leaving all LVTs empty on deck.
@@ -707,7 +1142,7 @@ function Driving.PickSpawnBoat(teamId)
     local list = Vehicles.List()
     for _, v in ipairs(list) do
         if watercraftType(v.type) and v.entity.isValid and v.entity.acceptsPlayers
-            and not unloads[v.id] and not wedged(v) then
+            and not boatRetired(v.id) and not wedged(v) then
             local isAmphib = amphibiousType(v.type)
             local driver = v.entity:GetPlayerInEntry(0)
             if driver and driver.teamId == teamId then
@@ -726,7 +1161,7 @@ function Driving.PickSpawnBoat(teamId)
     local bestV, bestSeat, bestTier, bestScore = nil, nil, 99, -1e9
     for _, v in ipairs(list) do
         if watercraftType(v.type) and v.entity.isValid and v.entity.acceptsPlayers
-            and not unloads[v.id] and not wedged(v)
+            and not boatRetired(v.id) and not wedged(v)
             and not (amphibiousType(v.type) and Driving.Walled(v.position))
             and not Bounds.IsOutside(v.position, teamId) then
             local isAmphib = amphibiousType(v.type)
@@ -790,7 +1225,7 @@ end
 
 -- Seats a freshly-spawned bot directly into a chosen non-full watercraft and hands control to Driving.
 function Driving.AttachSpawnBoat(bot, v, seat)
-    if not bot or not bot.player or not v or not v.entity or not v.entity.isValid or unloads[v.id] then
+    if not bot or not bot.player or not v or not v.entity or not v.entity.isValid or boatRetired(v.id) then
         return false
     end
     local targetSeat = seat
@@ -855,6 +1290,9 @@ end
 -- A trip to start (no enemy in view): ride in a teammate-driven vehicle with a free seat within 25 m, man a gun post,
 -- or - if it wants a vehicle this life - drive the nearest free one within 40 m. About once a second (seat reads cost).
 function Driving.Consider(bot, feet, goal)
+    if bot.steer and bot.steer.water and bot.steer.water.crossing then
+        return false
+    end
     bot.driveCheck = (bot.driveCheck or 0) - 1
     if bot.driveCheck > 0 then
         return false
@@ -901,7 +1339,7 @@ function Driving.Consider(bot, feet, goal)
         local rideRange = (onShip and isWatercraft) and CLAIM_RANGE or RIDE_RANGE
         local movingFast = isWatercraft and ((v.velocityX or 0) ^ 2 + (v.velocityZ or 0) ^ 2) >= 16.0
         if drivableType(v.type) and id ~= bot.avoidVehicleId and v.entity.isValid and v.entity.acceptsPlayers
-            and not movingFast and flat(feet, v.position) <= rideRange and not unloads[id]
+            and not movingFast and flat(feet, v.position) <= rideRange and not boatRetired(id)
             and not Bounds.IsOutside(v.position, team) -- (after the cheap range test: a native call per vehicle)
             and not (justLanded and isWatercraft)
             and not (amphibiousType(v.type) and Driving.Walled(v.position)) then
@@ -1011,7 +1449,7 @@ function Driving.Consider(bot, feet, goal)
         for _, v in ipairs(Vehicles.List()) do
             local movingFast = ((v.velocityX or 0) ^ 2 + (v.velocityZ or 0) ^ 2) >= 4.0
             if watercraftType(v.type) and v.id ~= bot.avoidVehicleId and v.entity.isValid and v.entity.acceptsPlayers
-                and not wedged(v) and not unloads[v.id] and not movingFast
+                and not wedged(v) and not boatRetired(v.id) and not movingFast
                 and not v.entity:GetPlayerInEntry(0) and not claims[seatKey(v.id, 0)]
                 and flat(feet, v.position) <= CLAIM_RANGE and not Bounds.IsOutside(v.position, team)
                 and not (amphibiousType(v.type) and Driving.Walled(v.position)) then
@@ -1045,7 +1483,7 @@ function Driving.Consider(bot, feet, goal)
         -- (CLAIM_RANGE + 15: an amphibian counts 15 m nearer below; the range test saves a native area check per vehicle.)
         if drivableType(v.type) and id ~= bot.avoidVehicleId and v.entity.isValid and v.entity.acceptsPlayers and not wedged(v)
             and flat(feet, v.position) <= CLAIM_RANGE + 15 and not Bounds.IsOutside(v.position, team)
-            and not unloads[id] and not (boat and ashore ~= false) and not (justLanded and watercraftType(v.type))
+            and not boatRetired(id) and not (boat and ashore ~= false) and not (justLanded and watercraftType(v.type))
             and not (amphibiousType(v.type) and Driving.Walled(v.position)) then
             -- (An amphibian counts 15 m nearer for a bot off the navmesh: it drives on ashore, and a parked one blocks
             -- its spawner's deploys.)
@@ -1098,7 +1536,7 @@ local function walk(bot, transform, deltaTime)
         reservations[seatKey(d.vehicleId, d.seat)] = { bot = bot, untilTime = Clock.now + 10 }
         local enterDist = d.watercraft and 6.0 or 5.0
         if distance >= enterDist then
-            Navigator.NavigateTo(bot, transform, v.position, deltaTime, true, true)
+            Navigator.NavigateTo(bot, transform, v.position, deltaTime, true, true, d)
             return true
         end
         if bot.player:EnterVehicle(d.vehicle, d.seat) then
@@ -1121,7 +1559,7 @@ local function walk(bot, transform, deltaTime)
     end
     local enterDist = d.watercraft and 6.0 or 4.5
     if distance >= enterDist then
-        Navigator.NavigateTo(bot, transform, v.position, deltaTime, true, true)
+        Navigator.NavigateTo(bot, transform, v.position, deltaTime, true, true, d)
         return true
     end
     local entered = bot.player:EnterVehicle(d.vehicle, 0)
@@ -1175,19 +1613,20 @@ local function vehHalfLen(typeName)
 end
 
 -- A crewed vehicle ahead of this one (60-degree cone, hull-aware distance) - a blocker that moves on its own.
-local function crewedVehicleAhead(v)
+local function crewedVehicleAhead(v, gapMargin)
     local fx, fz = v.forward.x, v.forward.z
     local length = math.sqrt(fx * fx + fz * fz)
     if length < 1e-3 then
         return false
     end
     local selfHalf = vehHalfLen(v.type)
+    local margin = gapMargin or 4.5
     for _, other in ipairs(Vehicles.List()) do
-        if other.id ~= v.id and other.crewTeam ~= 0 and other.position
+        if other.id ~= v.id and (other.crewTeam == 1 or other.crewTeam == 2) and other.position
             and math.abs(other.position.y - v.position.y) < 4.0 then
             local ox, oz = other.position.x - v.position.x, other.position.z - v.position.z
             local od = math.sqrt(ox * ox + oz * oz)
-            local limit = math.max(9.0, selfHalf + vehHalfLen(other.type) + 4.5)
+            local limit = math.max(9.0, selfHalf + vehHalfLen(other.type) + margin)
             if od > 0.5 and od < limit and (ox * fx + oz * fz) / (od * length) > 0.5 then
                 return true
             end
@@ -1201,8 +1640,13 @@ local function rayClearDist(fx, fy, fz, dx, dz, len, slopeY)
     local from = vector.create(fx, fy, fz)
     local sy = slopeY or 0.0
     local hit = RaycastManager:Raycast(from, vector.create(fx + dx * len, fy + sy * len, fz + dz * len), PROBE_FLAGS, 0.98)
-    if hit and hit.fraction >= 0 and hit.fraction <= 1 then
-        return hit.fraction * len
+    if hit then
+        if hit.fraction ~= nil and hit.fraction >= 0 and hit.fraction <= 1 then
+            return hit.fraction * len
+        end
+        if hit.position ~= nil then
+            return math.min(len, flat(from, hit.position))
+        end
     end
     return len
 end
@@ -1478,30 +1922,33 @@ local function sampleRearClearance(d, position, fwdX, fwdZ, backSlopeY)
     return free
 end
 
--- Evaluates one live vehicle or lingering wreck as a forward bumper-gap blocker.
-local function checkNearbyHull(v, fwdX, fwdZ, rx, rz, selfHalf, teamId, other, isWreck, bestBias, minGap, blocker)
+-- Evaluates one live vehicle or lingering wreck as a lateral steer-avoidance hull and/or forward-braking blocker.
+-- Steering gap (minGap) and forward-braking gap (minBlockGap) are tracked independently so enumeration order never
+-- lets a side-by-side hull mask a close vehicle directly ahead.
+local function checkNearbyHull(v, fwdX, fwdZ, rx, rz, selfHalf, teamId, other, isWreck, bestBias, minGap, minBlockGap, hasBlocker)
     if other.id == v.id or not other.position or math.abs(other.position.y - v.position.y) >= 4.0 then
-        return bestBias, minGap, blocker
+        return bestBias, minGap, minBlockGap, hasBlocker
     end
     local ox, oz = other.position.x - v.position.x, other.position.z - v.position.z
     local d2 = ox * ox + oz * oz
-    if d2 <= 2.25 or d2 >= 324.0 then
-        return bestBias, minGap, blocker
+    if d2 <= 2.25 or d2 >= 400.0 then
+        return bestBias, minGap, minBlockGap, hasBlocker
     end
     local ahead = ox * fwdX + oz * fwdZ
-    if ahead <= 1.5 then
-        return bestBias, minGap, blocker
-    end
     local lat = ox * rx + oz * rz
-    if math.abs(lat) >= 4.6 then
-        return bestBias, minGap, blocker
+    if ahead <= -1.0 or math.abs(lat) >= 5.2 then
+        return bestBias, minGap, minBlockGap, hasBlocker
     end
     local od = math.sqrt(d2)
     local gap = math.max(0.0, od - (selfHalf + vehHalfLen(other.type)))
-    if gap >= minGap then
-        return bestBias, minGap, blocker
+    if ahead <= 1.0 and gap >= 4.5 then
+        return bestBias, minGap, minBlockGap, hasBlocker
     end
-    minGap = gap
+    local wantSteer = gap < minGap
+    local wantBlock = ahead > 0.5 and gap < 13.0 and math.abs(lat) < 4.6 and gap < minBlockGap
+    if not wantSteer and not wantBlock then
+        return bestBias, minGap, minBlockGap, hasBlocker
+    end
     local sameTeam = (not isWreck) and teamId ~= nil and other.crewTeam == teamId
     local ovx = isWreck and 0.0 or (other.velocityX or 0.0)
     local ovz = isWreck and 0.0 or (other.velocityZ or 0.0)
@@ -1516,32 +1963,39 @@ local function checkNearbyHull(v, fwdX, fwdZ, rx, rz, selfHalf, teamId, other, i
     local headOn = sameTeam and headDot < -0.25
     -- Head-on friendly vehicles both steer right (-turn) so they pass cleanly port-to-port.
     local sign = headOn and -1.0 or (lat >= 0 and 1.0 or -1.0)
-    if isWreck then
-        bestBias = sign * math.clamp((13.0 - gap) / 7.0, 0.35, 1.15)
-    else
-        bestBias = sign * math.clamp((11.0 - gap) / 7.5, 0.25, 1.00)
+    if wantSteer then
+        minGap = gap
+        if isWreck then
+            bestBias = sign * math.clamp((13.0 - gap) / 6.5, 0.35, 1.20)
+        else
+            bestBias = sign * math.clamp((12.0 - gap) / 7.0, 0.28, 1.15)
+        end
     end
-    if gap < 9.0 and math.abs(lat) < 4.0 then
+    if wantBlock then
+        minBlockGap = gap
+        hasBlocker = true
+        local selfAlong = (v.velocityX or 0.0) * fwdX + (v.velocityZ or 0.0) * fwdZ
         local otherAlong = ovx * fwdX + ovz * fwdZ
+        local closingSpd = math.max(0.0, selfAlong - otherAlong)
+        local safeGap = DRIVE_OPT.CONVOY_SAFE_GAP + closingSpd * DRIVE_OPT.CONVOY_TTC_GAIN
         local otherBacking = sameTeam and headDot > 0.25 and otherAlong < -0.3
         local stationary = isWreck or otherSpd < 0.8
         local yieldBack = sameTeam and (
-            (headOn and gap < 4.5 and (v.id or 0) > (other.id or 0))
-            or (gap < 3.0 and (stationary or otherBacking))
+            (headOn and gap < 5.0 and (v.id or 0) > (other.id or 0))
+            or (gap < DRIVE_OPT.CONVOY_BACK_GAP and (stationary or otherBacking))
         )
-        blocker = {
-            pos = other.position,
-            gap = gap,
-            friendly = sameTeam,
-            stationary = stationary,
-            wreck = isWreck,
-            headOn = headOn,
-            otherBacking = otherBacking,
-            yieldBack = yieldBack,
-            turnAway = sign,
-        }
+        blockerBuf.id = other.id
+        blockerBuf.gap = gap
+        blockerBuf.safeGap = safeGap
+        blockerBuf.closingSpd = closingSpd
+        blockerBuf.friendly = sameTeam
+        blockerBuf.stationary = stationary
+        blockerBuf.headOn = headOn
+        blockerBuf.otherBacking = otherBacking
+        blockerBuf.yieldBack = yieldBack
+        blockerBuf.turnAway = sign
     end
-    return bestBias, minGap, blocker
+    return bestBias, minGap, minBlockGap, hasBlocker
 end
 
 -- Bumper-gap-aware vehicle & wreck repulsion, friendly convoy spacing, and head-on right-hand deadlock resolver.
@@ -1549,16 +2003,16 @@ end
 local function nearbyVehicleAvoidance(v, fwdX, fwdZ, teamId)
     local rx, rz = fwdZ, -fwdX -- right vector (+lat = other hull on our right; +turn steers left, -turn steers right)
     local selfHalf = vehHalfLen(v.type)
-    local bestBias, minGap, blocker = 0.0, 18.0, nil
+    local bestBias, minGap, minBlockGap, hasBlocker = 0.0, 18.0, 13.0, false
     for _, other in ipairs(Vehicles.List()) do
-        bestBias, minGap, blocker = checkNearbyHull(v, fwdX, fwdZ, rx, rz, selfHalf, teamId, other, false, bestBias, minGap, blocker)
+        bestBias, minGap, minBlockGap, hasBlocker = checkNearbyHull(v, fwdX, fwdZ, rx, rz, selfHalf, teamId, other, false, bestBias, minGap, minBlockGap, hasBlocker)
     end
     if Vehicles.Wrecks then
         for _, wreck in ipairs(Vehicles.Wrecks()) do
-            bestBias, minGap, blocker = checkNearbyHull(v, fwdX, fwdZ, rx, rz, selfHalf, teamId, wreck, true, bestBias, minGap, blocker)
+            bestBias, minGap, minBlockGap, hasBlocker = checkNearbyHull(v, fwdX, fwdZ, rx, rz, selfHalf, teamId, wreck, true, bestBias, minGap, minBlockGap, hasBlocker)
         end
     end
-    return bestBias, minGap, blocker
+    return bestBias, minGap, hasBlocker and blockerBuf or nil
 end
 
 local function boatFull(vehicle)
@@ -1582,8 +2036,8 @@ local function ridersComing(vehicleId, vehicle)
     return false
 end
 
-local function hitIsVehicle(hitPos, selfId)
-    for _, other in ipairs(Vehicles.List()) do
+local function hitIsVehicle(hitPos, selfId, vehList)
+    for _, other in ipairs(vehList or Vehicles.List()) do
         if other.id ~= selfId and other.position then
             local ox, oz = other.position.x - hitPos.x, other.position.z - hitPos.z
             if ox * ox + oz * oz < 30.25 and math.abs(other.position.y - hitPos.y) < 3.5 then
@@ -1596,7 +2050,466 @@ end
 
 -- Clear stale heading / intent history on early-return stops so resuming driving does not spike smoothYawRate.
 local function clearTurnHistory(d)
-    d.lastHeading, d.lastIntent, d.smoothYawRate = nil, nil, 0.0
+    d.lastHeading, d.lastIntent, d.smoothYawRate, d.sailTurn = nil, nil, 0.0, 0.0
+    d.yawHeading, d.yawAt = nil, nil
+    d.lastThrottle, d.slopeStallTimer = nil, 0.0
+end
+
+-- Watercraft sailing state machine: landing selection/revalidation, ship departure/deck drop, and landing unload.
+-- Returns (sailing, earlyReturn).
+local function updateSailing(bot, d, v, position, fwdX, fwdZ, deltaTime)
+    local floating = afloat(position)
+    if not d.sailed and not floating and d.amphibious and not d.forceSail then
+        d.ashore = true -- (a boat always sails: it can start well above the water inside its ship)
+    end
+    local sailing = not d.ashore
+    if not sailing then
+        return false, false
+    end
+    cancelRoute(d)
+    d.path = nil
+    if not d.sailed and not d.forceSail then
+        local prevVoyage = voyageStarts[d.vehicleId]
+        if prevVoyage and prevVoyage.from and flat(position, prevVoyage.from) >= 25.0 then
+            d.sailed, d.sailStart, d.sailFrom, d.surfReswim = true, prevVoyage.at, prevVoyage.from, false
+            d.exitAstern, d.exitDrop, d.exitPoint = false, false, nil
+        end
+    end
+    local sailGoal = d.goal
+    local shipRef = d.sailFrom or position
+    local goalSurf = Water.Surface(sailGoal)
+    local goalOverDeepWater = goalSurf ~= nil and Water.Depth(sailGoal.x, goalSurf, sailGoal.z) >= 1.4
+    if (not d.surfReswim and flat(shipRef, sailGoal) < SWIM_SHIP_RANGE) or goalOverDeepWater then
+        sailGoal = nearestCapturablePoint(position) or sailGoal
+    end
+    local teamId = bot.player and bot.player.teamId or nil
+    local landingGoalMoved = d.landingGoal ~= nil and flat(d.landingGoal, sailGoal) > 30
+    if landingGoalMoved then
+        d.highLanding, d.highLandingGoal, d.closeTooHighSince = nil, nil, nil
+    end
+    local retryLanding = d.landingValid == false and Clock.now >= (d.landingRetryAt or 0)
+    if (not d.landing and d.landingValid ~= false) or landingGoalMoved or retryLanding then
+        local hadLanding = d.landing ~= nil
+        local goalSpan = flat(position, sailGoal)
+        local awayFromShipStart = d.sailed and d.sailFrom ~= nil and flat(position, d.sailFrom) > SWIM_SHIP_RANGE
+        local minLanding = (d.surfReswim or awayFromShipStart) and 0
+            or (goalSpan > SWIM_SHIP_RANGE and SWIM_SHIP_RANGE or (goalSpan * 0.5))
+        local avoidFrom = (not d.surfReswim) and d.sailFrom or nil
+        local spreadTeam = (not d.surfReswim) and teamId or nil
+        local pad = d.amphibious and DRIVE_OPT.AMPHIB_INLAND_PAD or DRIVE_OPT.BOAT_INLAND_PAD
+        local inWaterNow = d.surfReswim == true
+        if not inWaterNow and awayFromShipStart then
+            if floating then
+                inWaterNow = true
+            else
+                local curSurf = Water.Surface(position)
+                inWaterNow = curSurf ~= nil and Water.Depth(position.x, curSurf, position.z) >= 1.4
+            end
+        end
+        local nextLanding, landingConfirmed = landingPoint(position, sailGoal, minLanding, nil, avoidFrom, pad, inWaterNow, spreadTeam, d.vehicleId)
+        if nextLanding and landingConfirmed then
+            d.landing, d.landingGoal, d.landingValid, d.landingRetryAt = nextLanding, sailGoal, true, nil
+            d.highLanding, d.highLandingGoal, d.closeTooHighSince = nil, nil, nil
+            Stats.Add("boatCourses")
+            Log.Limited("boat course", string.format("%s's %s at [%.1f, %.1f, %.1f] (water %s): landing at [%.1f, %.1f, %.1f], %.0f m away, for a goal %.0f m away",
+                bot.name, d.typeName, position.x, position.y, position.z, tostring(Water.Surface(position)), d.landing.x,
+                d.landing.y, d.landing.z, flat(position, d.landing), flat(position, sailGoal)))
+        else
+            local prevOOB = d.landing ~= nil and outsideCombatArea(d.landing, teamId)
+            local goalOOB = outsideCombatArea(sailGoal, teamId)
+            local keepPrev = d.landingValid and d.landing and not prevOOB
+            if not keepPrev then
+                if nextLanding then
+                    d.landing = nextLanding
+                elseif not goalOOB then
+                    d.landing = sailGoal
+                else
+                    d.landing = nil
+                end
+            end
+            d.landingGoal, d.landingValid = sailGoal, false
+            d.landingRetryAt = Clock.now + DRIVE_OPT.LANDING_RETRY_COOLDOWN
+            if nextLanding and not hadLanding then
+                Stats.Add("boatCourses")
+            end
+        end
+    end
+    -- If an alternate shore was not found after a close high-shore timeout, revalidate the saved original shore
+    -- once water rises back within BOAT_MAX_SHORE_RISE (clearing it on goal change, OOB, or disconnect).
+    if d.landingValid == false and d.highLanding then
+        if not d.highLandingGoal or flat(d.highLandingGoal, sailGoal) > 30 then
+            d.highLanding, d.highLandingGoal = nil, nil
+        else
+            local hlSurf = Water.Surface(d.highLanding) or Water.Surface(position)
+            if (not hlSurf) or d.highLanding.y <= hlSurf + DRIVE_OPT.BOAT_MAX_SHORE_RISE then
+                if validLanding(d.highLanding, sailGoal, teamId) then
+                    d.landing, d.landingGoal, d.landingValid, d.landingRetryAt = d.highLanding, sailGoal, true, nil
+                    d.highLanding, d.highLandingGoal, d.closeTooHighSince = nil, nil, nil
+                else
+                    d.highLanding, d.highLandingGoal = nil, nil
+                end
+            end
+        end
+    end
+    if d.edgeRetryAt then
+        if Clock.now < d.edgeRetryAt then
+            d.edgeWaitTotal = (d.edgeWaitTotal or 0.0) + deltaTime
+            bot.move.forward, bot.move.turn = 0.0, 0.0
+            d.stuckTimer, d.progressTimer, d.progressMark = 0.0, 0.0, position
+            clearTurnHistory(d)
+            return true, true
+        end
+        d.edgeRetryAt = nil
+        d.sailed = false
+    end
+    if not d.sailed then
+        local waitTarget = ridersComing(d.vehicleId, d.vehicle) and 11.0 or BOARD_WAIT
+        if d.inTime < waitTarget and not boatFull(d.vehicle) then
+            bot.move.forward, bot.move.turn = 0.0, 0.0
+            d.stuckTimer, d.progressTimer, d.progressMark = 0.0, 0.0, position
+            clearTurnHistory(d)
+            return true, true
+        end
+        d.sailed, d.sailStart, d.sailFrom, d.surfReswim = true, Clock.now, position, false
+            -- Out of the ship first: 35 m straight along the way it lies (turning at once spins it against the hull),
+            -- astern when the way ahead is blocked and astern is free.
+            -- (Start 8.5 m ahead / 6 m astern on a Higgins: its stern-biased 11 m hull extends ~7 m forward of origin.)
+            local function free(sign)
+                local off = (d.watercraft and not d.amphibious) and (sign > 0 and 8.5 or 6.0) or 5.0
+                local from = vector.create(position.x + fwdX * off * sign, position.y + 1.8, position.z + fwdZ * off * sign)
+                local hit = RaycastManager:Raycast(from, vector.create(from.x + fwdX * 30 * sign, from.y, from.z + fwdZ * 30 * sign),
+                    PROBE_FLAGS, 0.98)
+                return hit and flat(from, hit.position) or 30.0
+            end
+            local ahead, astern = free(1), free(-1)
+            d.exitAstern = astern > ahead + 3 and not d.deckPath
+            local sign = d.exitAstern and -1 or 1
+            d.exitPoint = vector.create(position.x + fwdX * 35 * sign, position.y, position.z + fwdZ * 35 * sign)
+            -- A deck amphibian (forceSail) drives off the deck's ramp/edge into the water.
+            -- Probe hull-forward bearings first (LST bow ramps align with parked LVTs), then landing-relative bearings,
+            -- tracing segments along the actual deck/ramp slope from ellipse-fitted hull clearance so side bulwarks
+            -- (4.5 m abeam) are not skipped and sloping bow ramps pass cleanly beneath overhead bow gantries.
+            local edge = nil
+            if d.forceSail then
+                local surface = Water.Surface(position) or (position.y - 5)
+                local aimRef = d.landing or sailGoal
+                local base = math.atan2(aimRef.x - position.x, aimRef.z - position.z)
+                local hullA = math.atan2(fwdX, fwdZ)
+                local candidates = {}
+                local function addAngle(a)
+                    for _, existing in ipairs(candidates) do
+                        if math.abs(wrapPi(a - existing)) < 0.12 then
+                            return
+                        end
+                    end
+                    table.insert(candidates, a)
+                end
+                for _, deg in ipairs(DECK_HULL_ANGLES) do
+                    addAngle(hullA + math.rad(deg))
+                end
+                for _, deg in ipairs(DECK_AIM_ANGLES) do
+                    addAngle(base + math.rad(deg))
+                end
+                local why = {}
+                local vehicleBlocked = false
+                local vehList = Vehicles.List()
+                for _, angle in ipairs(candidates) do
+                    local dx, dz = math.sin(angle), math.cos(angle)
+                    local along = math.abs(dx * fwdX + dz * fwdZ)
+                    local side = math.abs(dx * (-fwdZ) + dz * fwdX)
+                    -- True hull clearance ellipse: ~4.5 m bow/stern, ~3.57 m diagonal, ~2.2 m abeam.
+                    local startOff = math.sqrt((4.0 * along) ^ 2 + (1.7 * side) ^ 2) + 0.5
+                    local prevReach, curY = startOff, position.y
+                    local reason = "deck to 52 m"
+                    -- Check for another vehicle queued directly ahead along this bearing (even inside startOff).
+                    local queuedVeh = false
+                    for _, other in ipairs(vehList) do
+                        if other.id ~= d.vehicleId and other.position and math.abs(other.position.y - position.y) < 3.0 then
+                            local ox, oz = other.position.x - position.x, other.position.z - position.z
+                            local alongO = ox * dx + oz * dz
+                            local latO = math.abs(ox * (-dz) + oz * dx)
+                            if alongO > 2.5 and alongO < 12.0 and latO < 2.6 then
+                                queuedVeh = true
+                                vehicleBlocked = true
+                                reason = string.format("vehicle at %.0f m", alongO)
+                                break
+                            end
+                        end
+                    end
+                    for _, reach in ipairs(DECK_PROBE_REACHES) do
+                        if queuedVeh then
+                            break
+                        end
+                        if reach > startOff + 0.8 then
+                            local px, pz = position.x + dx * prevReach, position.z + dz * prevReach
+                            local x, z = position.x + dx * reach, position.z + dz * reach
+                            -- Start downward deck probe at curY + 1.35 m (below ~2.2 m LST overhead bow gantries,
+                            -- while still catching any real > 0.65 m wall/step ahead).
+                            local deck = RaycastManager:Raycast(vector.create(x, curY + 1.35, z),
+                                vector.create(x, surface - 1.5, z), PROBE_FLAGS, 0.98)
+                            local offDeck = not deck or deck.position.y < surface + 0.5
+                            if deck and not offDeck and deck.position.y - curY > 0.65 then
+                                if hitIsVehicle(deck.position, d.vehicleId, vehList) then
+                                    vehicleBlocked = true
+                                    reason = string.format("vehicle at %.0f m", reach)
+                                else
+                                    reason = string.format("step at %.0f m", reach)
+                                end
+                                break
+                            end
+                            local segEndY = offDeck and curY or deck.position.y
+                            local lowFrom = vector.create(px, curY + 0.55, pz)
+                            local lowTo = vector.create(x, segEndY + 0.55, z)
+                            local highFrom = vector.create(px, curY + 1.25, pz)
+                            local highTo = vector.create(x, segEndY + 1.25, z)
+                            local wall = nil
+                            if RaycastManager.RaycastHits then
+                                local lowHit, highHit = RaycastManager:RaycastHits(PROBE_FLAGS,
+                                    lowFrom, lowTo, highFrom, highTo, 0.98)
+                                if lowHit then
+                                    wall = RaycastManager:Raycast(lowFrom, lowTo, PROBE_FLAGS, 0.98)
+                                end
+                                if not wall and (highHit or highHit == nil) then
+                                    wall = RaycastManager:Raycast(highFrom, highTo, PROBE_FLAGS, 0.98)
+                                end
+                            else
+                                wall = RaycastManager:Raycast(lowFrom, lowTo, PROBE_FLAGS, 0.98)
+                                    or RaycastManager:Raycast(highFrom, highTo, PROBE_FLAGS, 0.98)
+                            end
+                            if wall then
+                                local dist = prevReach + flat(lowFrom, wall.position)
+                                if hitIsVehicle(wall.position, d.vehicleId, vehList) then
+                                    vehicleBlocked = true
+                                    reason = string.format("vehicle at %.0f m", dist)
+                                else
+                                    reason = string.format("wall at %.0f m", dist)
+                                end
+                                break
+                            end
+                            if offDeck then
+                                edge = { dx = dx, dz = dz, reach = reach,
+                                    off = math.deg(wrapPi(angle - base)),
+                                    hullOff = math.deg(wrapPi(angle - hullA)) }
+                                break
+                            end
+                            prevReach, curY = reach, deck.position.y
+                        end
+                    end
+                    if edge then
+                        break
+                    end
+                    if #why < 8 then
+                        table.insert(why, string.format("%+.0f: %s", math.deg(wrapPi(angle - hullA)), reason))
+                    end
+                end
+                if not edge and vehicleBlocked and (d.edgeWaitTotal or 0.0) < 18.0 then
+                    -- Another amphibian is queued in front of us on the ramp: wait briefly and re-probe once it launches.
+                    d.edgeRetryAt = Clock.now + 2.5
+                    d.stuckTimer, d.progressTimer, d.progressMark = 0.0, 0.0, position
+                    bot.move.forward, bot.move.turn = 0.0, 0.0
+                    Log.Limited("deck edge wait", string.format("%s's %s waiting on deck for vehicle ahead to clear ramp (%s)",
+                        bot.name, d.typeName, table.concat(why, ", ")))
+                    clearTurnHistory(d)
+                    return true, true
+                end
+                if not edge then
+                    -- (Walled in: left after 5 s, not 35.)
+                    d.noEdge = true
+                    -- (Only logged, not learned: a vehicle on land near water can read as walled by mistake.)
+                    Log.Limited("deck edge", string.format("%s's %s at [%.1f, %.1f, %.1f]: no deck edge found (%s)", bot.name, d.typeName,
+                        position.x, position.y, position.z, table.concat(why, ", ")))
+                    if not Driving.Walled(position) then
+                        -- Not a known walled deck: back to its route on land, not left. Keep d.sailed = false so
+                        -- canReswim / ship-deck trap exemption stay intact while canDeckSail gates retries via
+                        -- DECK_FAIL_COOLDOWN (vehicle-blocked ramp) or DECK_FAIL_MOVE_DIST (static inland spot).
+                        Log.Info(string.format("walled deck spot? check it, then add to Driving's walled list: vector.create(%.1f, 0, %.1f) (%s) - driving its route instead",
+                            position.x, position.z, d.typeName))
+                        d.sailed = false
+                        if vehicleBlocked then
+                            d.deckFailedAt, d.deckFailedPos, d.edgeWaitTotal = Clock.now, nil, 0.0
+                            d.deckFailStreak = math.min((d.deckFailStreak or 0) + 1, DECK_FAIL_MAX_STREAK)
+                        else
+                            d.deckFailedAt, d.deckFailedPos, d.deckFailStreak = nil, position, 0
+                        end
+                        d.forceSail, d.ashore, d.surfReswim, d.noEdge, d.deckPath, d.exitPoint = false, true, false, false, nil, nil
+                        d.exitAstern, d.exitDrop = false, false
+                        clearLandingState(d)
+                        clearTurnHistory(d)
+                        return false, true
+                    end
+                end
+                if edge then
+                    d.exitAstern, d.deckPath, d.exitDrop, d.deckFailStreak = false, nil, true, 0
+                    d.exitPoint = vector.create(position.x + edge.dx * (edge.reach + 20), position.y, position.z + edge.dz * (edge.reach + 20))
+                    Stats.Add("amphibianDeckDrops")
+                end
+            end
+            voyageStarts[d.vehicleId] = { from = position, at = Clock.now }
+            Stats.Add(d.exitAstern and "boatExitsAstern" or "boatExitsAhead")
+            Log.Limited("boat exit", string.format("%s's %s leaving its ship %s (free %.0f m ahead, %.0f m astern), then %.0f m to the landing",
+                bot.name, d.typeName, edge and string.format("off the deck's edge %.0f m away, %.0f deg off the landing (hull %+.0f deg)", edge.reach, edge.off, edge.hullOff or 0)
+                or d.exitAstern and "astern" or "ahead", ahead, astern, d.landing and flat(position, d.landing) or 0))
+            Stats.Add("boatDepartures")
+    end
+    -- (An edge drop runs until it floats - its edge can be 50 m off; avoid clearing exitPoint into a ship
+    -- bulkhead at 30 s while the hull is still >2 m above water on the upper/well deck.)
+    local dropSurf = d.exitDrop and Water.Surface(position) or nil
+    local dropTimedOut = Clock.now - d.sailStart > 30 and (not dropSurf or position.y <= dropSurf + 2.0)
+    if d.exitPoint and (d.exitDrop and (afloat(position) or dropTimedOut)
+        or not d.exitDrop and (flat(position, d.sailFrom) > 28 or Clock.now - d.sailStart > 12)) then
+        local wasDrop = d.exitDrop
+        d.exitDrop = false
+        d.exitPoint, d.exitAstern = nil, false
+        d.progressTimer, d.progressMark, d.stuckTimer = 0.0, position, 0.0
+        -- After leaving a ship bay (either astern or ahead parallel to a 150 m carrier/LST hull), check if
+        -- the mothership lies between us and the beach; if so, swing ~44 m abeam (inside bounds) before turning shoreward.
+        if not wasDrop and d.sailFrom and d.landing and flat(position, d.landing) > 65.0 then
+            local bx, bz = d.landing.x - position.x, d.landing.z - position.z
+            local bl = math.sqrt(bx * bx + bz * bz)
+            if bl > 1.0 then
+                bx, bz = bx / bl, bz / bl
+                local surfY = math.max(position.y, Water.Surface(position) or position.y) + 1.8
+                local startOff = (d.watercraft and not d.amphibious) and 8.5 or 5.0
+                -- Check if straight line toward beach is blocked by a ship hull within 55 m.
+                if rayClearDist(position.x + bx * startOff, surfY, position.z + bz * startOff, bx, bz, 55.0) < 52.0 then
+                    local lx, lz = -bz, bx -- left beam perpendicular
+                    local rx, rz = bz, -bx -- right beam perpendicular
+                    local freeL = rayClearDist(position.x + lx * startOff, surfY, position.z + lz * startOff, lx, lz, 48.0)
+                    local freeR = rayClearDist(position.x + rx * startOff, surfY, position.z + rz * startOff, rx, rz, 48.0)
+                    local sx, sz = (freeL >= freeR) and lx or rx, (freeL >= freeR) and lz or rz
+                    local cand = vector.create(position.x + sx * 44.0 + bx * 22.0, position.y, position.z + sz * 44.0 + bz * 22.0)
+                    if Bounds.IsOutside(cand, bot.player.teamId) then
+                        local alt = vector.create(position.x - sx * 44.0 + bx * 22.0, position.y, position.z - sz * 44.0 + bz * 22.0)
+                        cand = not Bounds.IsOutside(alt, bot.player.teamId) and alt or nil
+                    end
+                    if cand then
+                        d.shipClearPoint = cand
+                        d.shipClearUntil = Clock.now + 14.0
+                    end
+                end
+            end
+        end
+    end
+    if d.shipClearPoint and (flat(position, d.shipClearPoint) < 16.0 or Clock.now > (d.shipClearUntil or 0)) then
+        d.shipClearPoint = nil
+    end
+    if d.exitAstern then
+        -- Straight astern out of the ship (no back-off counting meanwhile).
+        bot.move.forward, bot.move.turn = -1.0, 0.0
+        d.stuckTimer, d.progressTimer, d.progressMark, d.reverseCount = 0.0, 0.0, position, 0
+        applySteering(bot, d, v, deltaTime)
+        clearTurnHistory(d)
+        return true, true
+    end
+    if d.forceSail and d.sailStart and Clock.now - d.sailStart > (d.noEdge and 5 or 35) and not afloat(position)
+        and flat(position, d.sailFrom) < 40 then
+        -- Ban genuinely deck-bound amphibians (crew/riders out, never taken again this level, without setting boatLandedAt)
+        -- so bots do not cycle endlessly on a blocked ramp or get stranded on the ship for LANDED_KEEP s.
+        deckBound[d.vehicleId] = Clock.now
+        bot.avoidVehicleId = d.vehicleId
+        Stats.Add("amphibiansDeckBound")
+        Log.Limited("boat deck bound", string.format("%s's %s still on its deck at [%.1f, %.1f, %.1f] after %.0f s - left there, not taken again",
+            bot.name, d.typeName, position.x, position.y, position.z, Clock.now - d.sailStart))
+        release(bot, nil)
+        return true, true
+    end
+    d.sailTrace = (d.sailTrace or 0) - deltaTime
+    if d.sailTrace <= 0 then
+        d.sailTrace = 3.0
+        local surface = Water.Surface(position)
+        Log.Limited("boat trace", string.format("%s's %s sailing at [%.1f, %.1f, %.1f] (%s the water), %.1f m/s, %.0f m to the landing, %.0f s out, %d failed back-off(s); hull %.0f deg, course %.0f deg, off by %.0f deg, leaving the ship %d",
+            bot.name, d.typeName, position.x, position.y, position.z,
+            surface and string.format("%+.1f m on", position.y - surface) or "no", d.speed or 0, d.landing and flat(position, d.landing) or 0,
+            Clock.now - d.sailStart, d.reverseCount, math.deg(math.atan2(v.forward.x, v.forward.z)),
+            math.deg(math.atan2(v.velocityX, v.velocityZ)), math.deg(d.sailError or 0), d.exitPoint and 1 or 0))
+    end
+    local toLanding = d.landing and flat(position, d.landing) or math.huge
+    local awayFromShip
+    if d.surfReswim == true then
+        awayFromShip = (d.sailFrom ~= nil and flat(position, d.sailFrom) >= SURF_RESWIM_MIN_DIST)
+            or (d.sailStart ~= nil and Clock.now - d.sailStart >= SURF_RESWIM_MIN_TIME)
+    else
+        awayFromShip = d.sailFrom ~= nil
+            and flat(position, d.sailFrom) > math.min(SWIM_SHIP_RANGE, math.max(25.0, flat(d.sailFrom, d.landing or d.sailFrom) * 0.6))
+    end
+    local waterSurf = Water.Surface(position)
+    local waterDepth = waterSurf and Water.Depth(position.x, waterSurf, position.z) or 0.0
+    local landed, ashore, boatAtPoint
+    if d.amphibious then
+        local onDryLand = ((not waterSurf or waterDepth < 0.7) and (Water.OnLand(position) and true or false)
+            or nearDryMesh(position, waterSurf, DRIVE_OPT.BOAT_HULL_SNAP_MAX, teamId)) and true or false
+        local shallowOrLand = (not waterSurf) or waterDepth < 1.2
+        local landingUsable = d.landing ~= nil and d.landingValid ~= false and not outsideCombatArea(d.landing, teamId)
+        ashore = d.sailed and not floating and awayFromShip and shallowOrLand and (not waterSurf or position.y >= waterSurf - 0.5)
+        local dryOnMesh = isDryOnMesh(position, waterSurf, waterDepth, onDryLand)
+        local aground = d.reverseCount >= 1 and (dryOnMesh or (landingUsable and toLanding < 45 and (not waterSurf or waterDepth < 2.2)))
+        landed = d.sailed and awayFromShip and (ashore or (dryOnMesh and toLanding < LANDED) or (aground and (dryOnMesh or waterDepth < 0.7)))
+    else
+        landed, ashore, boatAtPoint = boatCanUnload(position, fwdX, fwdZ, d.landing, toLanding, waterSurf, waterDepth, d, awayFromShip, floating, teamId)
+    end
+    if landed and not d.amphibious then
+        local aboard = 0
+        for seat = 0, d.vehicle.entryCount - 1 do
+            if d.vehicle:GetPlayerInEntry(seat) then
+                aboard += 1
+            end
+        end
+        unloads[d.vehicleId] = Clock.now
+        voyageStarts[d.vehicleId] = nil
+        abandoned[d.vehicleId] = { at = Clock.now, position = position }
+        bot.avoidVehicleId, bot.boatLandedAt = d.vehicleId, Clock.now
+        Stats.Add("boatLandings")
+        Stats.Add("boatLandedSoldiers", aboard)
+        Log.Limited("boat landed", string.format("%s's %s landed at [%.1f, %.1f, %.1f] (%s), %.0f m from its landing point, %.0f s after leaving - %d aboard get out",
+            bot.name, d.typeName, position.x, position.y, position.z, ashore and "out of the water" or boatAtPoint and "at the point"
+            or "aground", toLanding, Clock.now - (d.sailStart or Clock.now), aboard))
+        release(bot, nil)
+        return true, true
+    end
+    if landed then
+        voyageStarts[d.vehicleId] = nil
+        d.ashore, d.ashoreAt, d.forceSail, d.surfReswim, d.repathTimer, d.reverseCount, d.stuckTimer = true, Clock.now, false, false, 0.0, 0, 0.0
+        d.waterProgGrace = false
+        d.shipClearPoint = nil
+        clearLandingState(d)
+        clearTurnHistory(d)
+        sailing = false
+        Stats.Add("amphibiousAshore")
+        Log.Limited("boat landed", string.format("%s's %s ashore at [%.1f, %.1f, %.1f] after %.0f s afloat (%s) - on along the navmesh",
+            bot.name, d.typeName, position.x, position.y, position.z, Clock.now - (d.sailStart or Clock.now),
+            ashore and "out of the water" or toLanding < LANDED and "at the point" or "aground"))
+    end
+    return sailing, false
+end
+
+local function isOnShipDeckArea(d, position)
+    if not (d.amphibious and not d.sailed and d.ashoreAt == nil and not d.forceSail) then
+        return false, nil
+    end
+    if d.deckFailedPos ~= nil then
+        local dx = position.x - d.deckFailedPos.x
+        local dz = position.z - d.deckFailedPos.z
+        if (dx * dx + dz * dz) < DECK_FAIL_MOVE_DIST * DECK_FAIL_MOVE_DIST then
+            return false, nil
+        end
+        d.deckFailedPos = nil
+    end
+    if not d.startPosition or flat(position, d.startPosition) >= DRIVE_OPT.SHIP_DECK_START_RANGE then
+        return false, nil
+    end
+    local deckSurf = Water.Surface(position)
+    if deckSurf == nil or position.y - deckSurf >= DRIVE_OPT.SHIP_DECK_MAX_HEIGHT then
+        return false, nil
+    end
+    return true, deckSurf
+end
+
+local function isShipDeckBlockedArea(d, position, blockPos)
+    if Driving.Walled(position, DRIVE_OPT.SHIP_DECK_WALLED_RANGE)
+        or (blockPos and Driving.Walled(blockPos, DRIVE_OPT.SHIP_DECK_WALLED_RANGE)) then
+        return true
+    end
+    return isOnShipDeckArea(d, position)
 end
 
 -- The driver: a vehicle-layer path to the goal, followed with the learned steering axis and throttle, plus stuck handling.
@@ -1632,11 +2545,11 @@ local function drive(bot, deltaTime, alive)
         end
         -- Vehicle self-repair & defensive smoke/quick-repair (land armour only, never while swimming offshore).
         -- Defer or abort self-repair when a fixed gun needs hull rotation or an enemy is close / armoured.
-        local hullTurnNeeded = stop == true and math.abs(turn or 0.0) > HULL_TURN_BUSY_THRESHOLD
+        local hullTurnNeeded = stop == true and math.abs(turn or 0.0) > DRIVE_OPT.HULL_TURN_BUSY_THRESHOLD
         if bot.tankGun then
             bot.tankGun.lastHullTurnNeeded = hullTurnNeeded
         end
-        local closeThreat = target ~= nil and (target.vehicle or (target.d or math.huge) <= REPAIR_CLOSE_THREAT_RANGE)
+        local closeThreat = target ~= nil and (target.vehicle or (target.d or math.huge) <= DRIVE_OPT.REPAIR_CLOSE_THREAT_RANGE)
         if bot.tankGun then
             bot.tankGun.lastCloseThreat = closeThreat
         end
@@ -1717,7 +2630,10 @@ local function drive(bot, deltaTime, alive)
         return
     end
     d.arrived = false
-    local forward = v.forward
+    -- Use live 30 Hz entity forward while sailing so boats do not steer on 0.25 s stale Vehicles.Find snapshots.
+    local liveTf = (d.watercraft and not d.ashore and d.vehicle and d.vehicle.isValid) and d.vehicle.transform or nil
+    local liveForward = liveTf ~= nil and liveTf.forward ~= nil
+    local forward = liveForward and liveTf.forward or v.forward
     local fwdLength = math.sqrt(forward.x ^ 2 + forward.z ^ 2)
     local fwdX, fwdZ = forward.x / math.max(fwdLength, 1e-3), forward.z / math.max(fwdLength, 1e-3)
     -- Ground speed (smoothed).
@@ -1732,328 +2648,10 @@ local function drive(bot, deltaTime, alive)
     -- (near the point, out of the water, or aground): a boat is left with everyone out, an amphibian drives on.
     local sailing = false
     if d.watercraft and not d.ashore then
-        local floating = afloat(position)
-        if not d.sailed and not floating and d.amphibious and not d.forceSail then
-            d.ashore = true -- (a boat always sails: it can start well above the water inside its ship)
-        end
-        sailing = not d.ashore
-        if sailing then
-            cancelRoute(d)
-            d.path = nil
-            local sailGoal = d.goal
-            local shipRef = d.sailFrom or position
-            local goalSurf = Water.Surface(sailGoal)
-            local goalOverDeepWater = goalSurf ~= nil and Water.Depth(sailGoal.x, goalSurf, sailGoal.z) >= 1.4
-            if (not d.surfReswim and flat(shipRef, sailGoal) < SWIM_SHIP_RANGE) or goalOverDeepWater then
-                sailGoal = nearestCapturablePoint(position) or sailGoal
-            end
-            if not d.landing or flat(d.landingGoal, sailGoal) > 30 then
-                local goalSpan = flat(position, sailGoal)
-                local minLanding = d.surfReswim and 0 or (goalSpan > SWIM_SHIP_RANGE and SWIM_SHIP_RANGE or (goalSpan * 0.5))
-                local avoidFrom = (not d.surfReswim) and d.sailFrom or nil
-                d.landing, d.landingGoal = landingPoint(position, sailGoal, minLanding, nil, avoidFrom, d.amphibious and 18.0 or nil, d.surfReswim), sailGoal
-                Stats.Add("boatCourses")
-                Log.Limited("boat course", string.format("%s's %s at [%.1f, %.1f, %.1f] (water %s): landing at [%.1f, %.1f, %.1f], %.0f m away, for a goal %.0f m away",
-                    bot.name, d.typeName, position.x, position.y, position.z, tostring(Water.Surface(position)), d.landing.x,
-                    d.landing.y, d.landing.z, flat(position, d.landing), flat(position, sailGoal)))
-            end
-            if d.edgeRetryAt then
-                if Clock.now < d.edgeRetryAt then
-                    d.edgeWaitTotal = (d.edgeWaitTotal or 0.0) + deltaTime
-                    bot.move.forward, bot.move.turn = 0.0, 0.0
-                    d.stuckTimer, d.progressTimer, d.progressMark = 0.0, 0.0, position
-                    clearTurnHistory(d)
-                    return
-                end
-                d.edgeRetryAt = nil
-                d.sailed = false
-            end
-            if not d.sailed then
-                local waitTarget = ridersComing(d.vehicleId, d.vehicle) and 11.0 or BOARD_WAIT
-                if d.inTime < waitTarget and not boatFull(d.vehicle) then
-                    bot.move.forward, bot.move.turn = 0.0, 0.0
-                    d.stuckTimer, d.progressTimer, d.progressMark = 0.0, 0.0, position
-                    clearTurnHistory(d)
-                    return
-                end
-                d.sailed, d.sailStart, d.sailFrom, d.surfReswim = true, Clock.now, position, false
-                -- Out of the ship first: 35 m straight along the way it lies (turning at once spins it against the hull),
-                -- astern when the way ahead is blocked and astern is free.
-                -- (Start 8.5 m ahead / 6 m astern on a Higgins: its stern-biased 11 m hull extends ~7 m forward of origin.)
-                local function free(sign)
-                    local off = (d.watercraft and not d.amphibious) and (sign > 0 and 8.5 or 6.0) or 5.0
-                    local from = vector.create(position.x + fwdX * off * sign, position.y + 1.8, position.z + fwdZ * off * sign)
-                    local hit = RaycastManager:Raycast(from, vector.create(from.x + fwdX * 30 * sign, from.y, from.z + fwdZ * 30 * sign),
-                        PROBE_FLAGS, 0.98)
-                    return hit and flat(from, hit.position) or 30.0
-                end
-                local ahead, astern = free(1), free(-1)
-                d.exitAstern = astern > ahead + 3 and not d.deckPath
-                local sign = d.exitAstern and -1 or 1
-                d.exitPoint = vector.create(position.x + fwdX * 35 * sign, position.y, position.z + fwdZ * 35 * sign)
-                -- A deck amphibian (forceSail) drives off the deck's ramp/edge into the water.
-                -- Probe hull-forward bearings first (LST bow ramps align with parked LVTs), then landing-relative bearings,
-                -- tracing segments along the actual deck/ramp slope from ellipse-fitted hull clearance so side bulwarks
-                -- (4.5 m abeam) are NEVER skipped and sloping bow ramps pass cleanly beneath overhead bow gantries.
-                local edge = nil
-                if d.forceSail then
-                    local surface = Water.Surface(position) or (position.y - 5)
-                    local base = math.atan2(d.landing.x - position.x, d.landing.z - position.z)
-                    local hullA = math.atan2(fwdX, fwdZ)
-                    local candidates = {}
-                    local function addAngle(a)
-                        for _, existing in ipairs(candidates) do
-                            if math.abs(wrapPi(a - existing)) < 0.12 then
-                                return
-                            end
-                        end
-                        table.insert(candidates, a)
-                    end
-                    for _, deg in ipairs({ 0, 10, -10, 20, -20 }) do
-                        addAngle(hullA + math.rad(deg))
-                    end
-                    for _, deg in ipairs({ 0, 22.5, -22.5, 45, -45, 90, -90, 135, -135, 180 }) do
-                        addAngle(base + math.rad(deg))
-                    end
-                    local why = {}
-                    local vehicleBlocked = false
-                    for _, angle in ipairs(candidates) do
-                        local dx, dz = math.sin(angle), math.cos(angle)
-                        local along = math.abs(dx * fwdX + dz * fwdZ)
-                        local side = math.abs(dx * (-fwdZ) + dz * fwdX)
-                        -- True hull clearance ellipse: ~4.5 m bow/stern, ~3.57 m diagonal, ~2.2 m abeam.
-                        local startOff = math.sqrt((4.0 * along) ^ 2 + (1.7 * side) ^ 2) + 0.5
-                        local prevReach, curY = startOff, position.y
-                        local reason = "deck to 52 m"
-                        -- Check for another vehicle queued directly ahead along this bearing (even inside startOff!).
-                        local queuedVeh = false
-                        for _, other in ipairs(Vehicles.List()) do
-                            if other.id ~= d.vehicleId and other.position and math.abs(other.position.y - position.y) < 3.0 then
-                                local ox, oz = other.position.x - position.x, other.position.z - position.z
-                                local alongO = ox * dx + oz * dz
-                                local latO = math.abs(ox * (-dz) + oz * dx)
-                                if alongO > 2.5 and alongO < 12.0 and latO < 2.6 then
-                                    queuedVeh = true
-                                    vehicleBlocked = true
-                                    reason = string.format("vehicle at %.0f m", alongO)
-                                    break
-                                end
-                            end
-                        end
-                        for _, reach in ipairs({ 6, 9, 12, 16, 20, 24, 28, 34, 40, 46, 52 }) do
-                            if queuedVeh then
-                                break
-                            end
-                            if reach > startOff + 0.8 then
-                                local px, pz = position.x + dx * prevReach, position.z + dz * prevReach
-                                local x, z = position.x + dx * reach, position.z + dz * reach
-                                -- Start downward deck probe at curY + 1.35 m (below ~2.2 m LST overhead bow gantries,
-                                -- while still catching any real > 0.65 m wall/step ahead!).
-                                local deck = RaycastManager:Raycast(vector.create(x, curY + 1.35, z),
-                                    vector.create(x, surface - 1.5, z), PROBE_FLAGS, 0.98)
-                                local offDeck = not deck or deck.position.y < surface + 0.5
-                                if deck and not offDeck and deck.position.y - curY > 0.65 then
-                                    if hitIsVehicle(deck.position, d.vehicleId) then
-                                        vehicleBlocked = true
-                                        reason = string.format("vehicle at %.0f m", reach)
-                                    else
-                                        reason = string.format("step at %.0f m", reach)
-                                    end
-                                    break
-                                end
-                                local segEndY = offDeck and curY or deck.position.y
-                                local wall = RaycastManager:Raycast(vector.create(px, curY + 0.55, pz),
-                                        vector.create(x, segEndY + 0.55, z), PROBE_FLAGS, 0.98)
-                                    or RaycastManager:Raycast(vector.create(px, curY + 1.25, pz),
-                                        vector.create(x, segEndY + 1.25, z), PROBE_FLAGS, 0.98)
-                                if wall then
-                                    local dist = prevReach + flat(vector.create(px, 0, pz), wall.position)
-                                    if hitIsVehicle(wall.position, d.vehicleId) then
-                                        vehicleBlocked = true
-                                        reason = string.format("vehicle at %.0f m", dist)
-                                    else
-                                        reason = string.format("wall at %.0f m", dist)
-                                    end
-                                    break
-                                end
-                                if offDeck then
-                                    edge = { dx = dx, dz = dz, reach = reach,
-                                        off = math.deg(wrapPi(angle - base)),
-                                        hullOff = math.deg(wrapPi(angle - hullA)) }
-                                    break
-                                end
-                                prevReach, curY = reach, deck.position.y
-                            end
-                        end
-                        if edge then
-                            break
-                        end
-                        if #why < 8 then
-                            table.insert(why, string.format("%+.0f: %s", math.deg(wrapPi(angle - hullA)), reason))
-                        end
-                    end
-                    if not edge and vehicleBlocked and (d.edgeWaitTotal or 0.0) < 18.0 then
-                        -- Another amphibian is queued in front of us on the ramp: wait briefly and re-probe once it launches!
-                        d.edgeRetryAt = Clock.now + 2.5
-                        d.stuckTimer, d.progressTimer, d.progressMark = 0.0, 0.0, position
-                        bot.move.forward, bot.move.turn = 0.0, 0.0
-                        Log.Limited("deck edge wait", string.format("%s's %s waiting on deck for vehicle ahead to clear ramp (%s)",
-                            bot.name, d.typeName, table.concat(why, ", ")))
-                        clearTurnHistory(d)
-                        return
-                    end
-                    if not edge then
-                        -- (Walled in: left after 5 s, not 35.)
-                        d.noEdge = true
-                        -- (Only logged, not learned: a vehicle on land near water can read as walled by mistake.)
-                        Log.Limited("deck edge", string.format("%s's %s at [%.1f, %.1f, %.1f]: no deck edge found (%s)", bot.name, d.typeName,
-                            position.x, position.y, position.z, table.concat(why, ", ")))
-                        if not Driving.Walled(position) then
-                            -- Not a known walled deck: back to its route on land, not left. sailed stays set, so it isn't
-                            -- sent sailing again.
-                            Log.Info(string.format("walled deck spot? check it, then add to Driving's walled list: vector.create(%.1f, 0, %.1f) (%s) - driving its route instead",
-                                position.x, position.z, d.typeName))
-                            d.forceSail, d.ashore, d.surfReswim, d.noEdge, d.deckPath, d.exitPoint = false, true, false, false, nil, nil
-                            clearTurnHistory(d)
-                            return
-                        end
-                    end
-                    if edge then
-                        d.exitAstern, d.deckPath, d.exitDrop = false, nil, true
-                        d.exitPoint = vector.create(position.x + edge.dx * (edge.reach + 20), position.y, position.z + edge.dz * (edge.reach + 20))
-                        Stats.Add("amphibianDeckDrops")
-                    end
-                end
-                Stats.Add(d.exitAstern and "boatExitsAstern" or "boatExitsAhead")
-                Log.Limited("boat exit", string.format("%s's %s leaving its ship %s (free %.0f m ahead, %.0f m astern), then %.0f m to the landing",
-                    bot.name, d.typeName, edge and string.format("off the deck's edge %.0f m away, %.0f deg off the landing (hull %+.0f deg)", edge.reach, edge.off, edge.hullOff or 0)
-                    or d.exitAstern and "astern" or "ahead", ahead, astern, flat(position, d.landing)))
-                Stats.Add("boatDepartures")
-            end
-            -- (An edge drop runs until it floats - its edge can be 50 m off; never clear exitPoint into a ship
-            -- bulkhead at 30 s while the hull is still >2 m above water on the upper/well deck!)
-            local dropSurf = d.exitDrop and Water.Surface(position) or nil
-            local dropTimedOut = Clock.now - d.sailStart > 30 and (not dropSurf or position.y <= dropSurf + 2.0)
-            if d.exitPoint and (d.exitDrop and (afloat(position) or dropTimedOut)
-                or not d.exitDrop and (flat(position, d.sailFrom) > 28 or Clock.now - d.sailStart > 12)) then
-                local wasDrop = d.exitDrop
-                d.exitDrop = false
-                d.exitPoint, d.exitAstern = nil, false
-                d.progressTimer, d.progressMark, d.stuckTimer = 0.0, position, 0.0
-                -- After leaving a ship bay (either astern OR ahead parallel to a 150 m carrier/LST hull), check if
-                -- the mothership lies between us and the beach; if so, swing ~44 m abeam (inside bounds) before turning shoreward!
-                if not wasDrop and d.sailFrom and d.landing and flat(position, d.landing) > 65.0 then
-                    local bx, bz = d.landing.x - position.x, d.landing.z - position.z
-                    local bl = math.sqrt(bx * bx + bz * bz)
-                    if bl > 1.0 then
-                        bx, bz = bx / bl, bz / bl
-                        local surfY = math.max(position.y, Water.Surface(position) or position.y) + 1.8
-                        local startOff = (d.watercraft and not d.amphibious) and 8.5 or 5.0
-                        -- Check if straight line toward beach is blocked by a ship hull within 55 m.
-                        if rayClearDist(position.x + bx * startOff, surfY, position.z + bz * startOff, bx, bz, 55.0) < 52.0 then
-                            local lx, lz = -bz, bx -- left beam perpendicular
-                            local rx, rz = bz, -bx -- right beam perpendicular
-                            local freeL = rayClearDist(position.x + lx * startOff, surfY, position.z + lz * startOff, lx, lz, 48.0)
-                            local freeR = rayClearDist(position.x + rx * startOff, surfY, position.z + rz * startOff, rx, rz, 48.0)
-                            local sx, sz = (freeL >= freeR) and lx or rx, (freeL >= freeR) and lz or rz
-                            local cand = vector.create(position.x + sx * 44.0 + bx * 22.0, position.y, position.z + sz * 44.0 + bz * 22.0)
-                            if Bounds.IsOutside(cand, bot.player.teamId) then
-                                local alt = vector.create(position.x - sx * 44.0 + bx * 22.0, position.y, position.z - sz * 44.0 + bz * 22.0)
-                                cand = not Bounds.IsOutside(alt, bot.player.teamId) and alt or nil
-                            end
-                            if cand then
-                                d.shipClearPoint = cand
-                                d.shipClearUntil = Clock.now + 14.0
-                            end
-                        end
-                    end
-                end
-            end
-            if d.shipClearPoint and (flat(position, d.shipClearPoint) < 16.0 or Clock.now > (d.shipClearUntil or 0)) then
-                d.shipClearPoint = nil
-            end
-            if d.exitAstern then
-                -- Straight astern out of the ship (no back-off counting meanwhile).
-                bot.move.forward, bot.move.turn = -1.0, 0.0
-                d.stuckTimer, d.progressTimer, d.progressMark, d.reverseCount = 0.0, 0.0, position, 0
-                applySteering(bot, d, v, deltaTime)
-                clearTurnHistory(d)
-                return
-            end
-            if d.forceSail and d.sailStart and Clock.now - d.sailStart > (d.noEdge and 5 or 35) and not afloat(position)
-                and flat(position, d.sailFrom) < 40 then
-                -- Ban genuinely deck-bound amphibians (in unloads: crew/riders out, never taken again this level)
-                -- so bots do not cycle endlessly on a blocked ramp.
-                unloads[d.vehicleId] = Clock.now
-                bot.avoidVehicleId = d.vehicleId
-                Stats.Add("amphibiansDeckBound")
-                Log.Limited("boat deck bound", string.format("%s's %s still on its deck at [%.1f, %.1f, %.1f] after %.0f s - left there, not taken again",
-                    bot.name, d.typeName, position.x, position.y, position.z, Clock.now - d.sailStart))
-                release(bot, nil)
-                return
-            end
-            d.sailTrace = (d.sailTrace or 0) - deltaTime
-            if d.sailTrace <= 0 then
-                d.sailTrace = 3.0
-                local surface = Water.Surface(position)
-                Log.Limited("boat trace", string.format("%s's %s sailing at [%.1f, %.1f, %.1f] (%s the water), %.1f m/s, %.0f m to the landing, %.0f s out, %d failed back-off(s); hull %.0f deg, course %.0f deg, off by %.0f deg, leaving the ship %d",
-                    bot.name, d.typeName, position.x, position.y, position.z,
-                    surface and string.format("%+.1f m on", position.y - surface) or "no", d.speed or 0, flat(position, d.landing),
-                    Clock.now - d.sailStart, d.reverseCount, math.deg(math.atan2(v.forward.x, v.forward.z)),
-                    math.deg(math.atan2(v.velocityX, v.velocityZ)), math.deg(d.sailError or 0), d.exitPoint and 1 or 0))
-            end
-            local toLanding = d.landing and flat(position, d.landing) or math.huge
-            local awayFromShip
-            if d.surfReswim == true then
-                awayFromShip = (d.sailFrom ~= nil and flat(position, d.sailFrom) >= SURF_RESWIM_MIN_DIST)
-                    or (d.sailStart ~= nil and Clock.now - d.sailStart >= SURF_RESWIM_MIN_TIME)
-            else
-                awayFromShip = d.sailFrom ~= nil
-                    and flat(position, d.sailFrom) > math.min(SWIM_SHIP_RANGE, math.max(25.0, flat(d.sailFrom, d.landing or d.sailFrom) * 0.6))
-            end
-            local waterSurf = Water.Surface(position)
-            local waterDepth = waterSurf and Water.Depth(position.x, waterSurf, position.z) or 0.0
-            local shallowOrLand = (not waterSurf) or onLand(position) or waterDepth < 1.2
-            -- Out of the water only once well clear of the spawn ship and actually on shallow ground/land,
-            -- not on a mid-ocean wave crest or trough.
-            local ashore = d.sailed and not floating and awayFromShip and shallowOrLand and (not waterSurf or position.y >= waterSurf - 0.5)
-            local aground = d.reverseCount >= 1 and (onLand(position) or (toLanding < 45 and (not waterSurf or waterDepth < 2.2)))
-            -- Boats unload within LANDED (15 m) so infantry wade ashore; amphibians stay in sailing mode until
-            -- actually on dry/shallow beach NavMesh rather than stopping 10-15 m offshore floating in surf.
-            local dryOnMesh = isDryOnMesh(position, waterSurf, waterDepth)
-            local landed
-            if d.amphibious then
-                landed = d.sailed and awayFromShip and (ashore or (dryOnMesh and toLanding < LANDED) or (aground and (onLand(position) or waterDepth < 0.9)))
-            else
-                landed = d.sailed and awayFromShip and (ashore or toLanding < LANDED or aground)
-            end
-            if landed and not d.amphibious then
-                local aboard = 0
-                for seat = 0, d.vehicle.entryCount - 1 do
-                    if d.vehicle:GetPlayerInEntry(seat) then
-                        aboard += 1
-                    end
-                end
-                unloads[d.vehicleId] = Clock.now
-                abandoned[d.vehicleId] = { at = Clock.now, position = position }
-                bot.avoidVehicleId, bot.boatLandedAt = d.vehicleId, Clock.now
-                Stats.Add("boatLandings")
-                Stats.Add("boatLandedSoldiers", aboard)
-                Log.Limited("boat landed", string.format("%s's %s landed at [%.1f, %.1f, %.1f] (%s), %.0f m from its landing point, %.0f s after leaving - %d aboard get out",
-                    bot.name, d.typeName, position.x, position.y, position.z, ashore and "out of the water" or toLanding < LANDED and "at the point"
-                    or "aground", toLanding, Clock.now - (d.sailStart or Clock.now), aboard))
-                release(bot, nil)
-                return
-            end
-            if landed then
-                d.ashore, d.ashoreAt, d.forceSail, d.surfReswim, d.landing, d.repathTimer, d.reverseCount, d.stuckTimer = true, Clock.now, false, false, nil, 0.0, 0, 0.0
-                d.shipClearPoint = nil
-                sailing = false
-                Stats.Add("amphibiousAshore")
-                Log.Limited("boat landed", string.format("%s's %s ashore at [%.1f, %.1f, %.1f] after %.0f s afloat (%s) - on along the navmesh",
-                    bot.name, d.typeName, position.x, position.y, position.z, Clock.now - (d.sailStart or Clock.now),
-                    ashore and "out of the water" or toLanding < LANDED and "at the point" or "aground"))
-            end
+        local sailDone
+        sailing, sailDone = updateSailing(bot, d, v, position, fwdX, fwdZ, deltaTime)
+        if sailDone then
+            return
         end
     end
     -- Macro multi-vehicle lane spreading: when another lower-ID friendly vehicle is already advancing or fighting
@@ -2070,27 +2668,43 @@ local function drive(bot, deltaTime, alive)
         claim.goal = d.goal
         claim.fighting = d.fighting
         claim.at = Clock.now
-        if d.laneFlank and (Clock.now >= (d.laneFlankUntil or 0) or flat(position, d.laneFlank) < 18.0
+        if d.laneFlank and (outsideReturn or Clock.now >= (d.laneFlankUntil or 0) or flat(position, d.laneFlank) < 18.0
             or (d.laneFlankGoal and flat(d.goal, d.laneFlankGoal) > 25.0)) then
             d.laneFlank, d.laneFlankGoal, d.laneFlankUntil = nil, nil, nil
             d.repathTimer = 0.0
         end
     else
         d.laneFlank = nil
+        d.holdingClosest = false
     end
     -- The route: re-planned every 8 s or when the goal moved 15 m+; a vehicle-sized search first, a soldier-sized one
     -- once after a vehicle-sized one found nothing (a tight spawn bay); five failures in a row count as stuck.
     d.repathTimer -= deltaTime
     local goalMoved = not d.pathGoal or flat(d.goal, d.pathGoal) > 15
+    if goalMoved then
+        d.holdingClosest = false
+        d.pathFailures = 0
+        d.narrowNext = false
+        d.routeStuck = false
+        if d.request ~= 0 then
+            if NavMesh and NavMesh.CancelPath then
+                NavMesh:CancelPath(d.request)
+            end
+            d.request = 0
+            d.requestGoal = nil
+        end
+    end
     if not sailing and d.request == 0 and (d.repathTimer <= 0 or goalMoved) then
-        if not d.laneFlank and flat(position, d.goal) > 52.0 then
+        if not outsideReturn and not d.laneFlank and flat(position, d.goal) > 52.0 then
             local gdx, gdz = d.goal.x - position.x, d.goal.z - position.z
             local gDist = math.sqrt(gdx * gdx + gdz * gdz)
             local ux, uz = gdx / gDist, gdz / gDist
             local rx, rz = uz, -ux
             local congested = false
             for oid, claim in pairs(laneClaims) do
-                if oid < d.vehicleId and claim.team == bot.player.teamId and (Clock.now - claim.at) < 4.5
+                if (Clock.now - claim.at) >= 4.5 then
+                    laneClaims[oid] = nil
+                elseif oid < d.vehicleId and claim.team == bot.player.teamId
                     and claim.goal and flat(claim.goal, d.goal) < 35.0 then
                     local ox, oz = claim.pos.x - position.x, claim.pos.z - position.z
                     local ahead = ox * ux + oz * uz
@@ -2101,10 +2715,11 @@ local function drive(bot, deltaTime, alive)
                     end
                 end
             end
-            if congested and NavMesh.IsAvailable and NavMesh:IsAvailable() and NavMesh.Snap then
+            if congested and NavMesh and NavMesh.IsAvailable and NavMesh:IsAvailable() and NavMesh.Snap then
                 local fwdStep = math.clamp(gDist * 0.48, 28.0, 55.0)
                 local prefSide = (d.vehicleId % 2 == 0) and 1.0 or -1.0
-                for _, side in ipairs({ prefSide, -prefSide }) do
+                for pass = 1, 2 do
+                    local side = (pass == 1) and prefSide or -prefSide
                     local raw = vector.create(
                         position.x + ux * fwdStep + rx * (side * 26.0),
                         position.y + 1.0,
@@ -2113,60 +2728,132 @@ local function drive(bot, deltaTime, alive)
                     local snapped = NavMesh:Snap(raw)
                     if snapped and flat(snapped, raw) < 14.0 and math.abs(snapped.y - position.y) < 9.0
                         and not Bounds.IsOutside(snapped, bot.player.teamId) and not Water.IsDeep(snapped) then
-                        d.laneFlank, d.laneFlankGoal, d.laneFlankUntil = snapped, d.goal, Clock.now + 20.0
-                        Stats.Add("driveLaneSpreads")
-                        Log.Limited("drive lane", string.format("%s's %s spreading onto %s flank [%.0f, %.0f] around congested corridor",
-                            bot.name, d.typeName, side > 0 and "right" or "left", snapped.x, snapped.z))
-                        break
+                        local flankOk = true
+                        if NavMesh and NavMesh.IsReachable ~= nil then
+                            local r1, m1 = NavMesh:IsReachable(position, snapped)
+                            if m1 == true and not r1 then
+                                flankOk = false
+                            else
+                                local r2, m2 = NavMesh:IsReachable(snapped, d.goal)
+                                if m2 == true and not r2 then
+                                    flankOk = false
+                                end
+                            end
+                        end
+                        if flankOk then
+                            d.laneFlank, d.laneFlankGoal, d.laneFlankUntil = snapped, d.goal, Clock.now + 20.0
+                            Stats.Add("driveLaneSpreads")
+                            Log.Limited("drive lane", string.format("%s's %s spreading onto %s flank [%.0f, %.0f] around congested corridor",
+                                bot.name, d.typeName, side > 0 and "right" or "left", snapped.x, snapped.z))
+                            break
+                        end
                     end
                 end
             end
         end
         local routeGoal = d.laneFlank or d.goal
-        d.requestWide = not d.narrowNext
-        d.narrowNext = false
-        d.request = NavMesh:RequestPath(position, routeGoal, math.random(1, 1000000), d.requestWide, true)
-        d.pathGoal = d.goal
-        d.repathTimer = 8.0
+        local holdAtClosest = false
+        local keepActivePath = false
+        if NavMesh and NavMesh.IsReachable ~= nil and NavMesh.GetClosestReachable ~= nil then
+            local reachable, goalOnMesh = NavMesh:IsReachable(position, routeGoal)
+            if goalOnMesh == true and not reachable then
+                local closest = NavMesh:GetClosestReachable(routeGoal, position)
+                if closest and math.abs(closest.y - routeGoal.y) <= DRIVE_OPT.VEH_REACHABLE_MAX_DY
+                    and flat(closest, routeGoal) <= DRIVE_OPT.VEH_REACHABLE_MAX_GOAL_DIST
+                    and not Bounds.IsOutside(closest, bot.player.teamId) and not Water.IsDeep(closest) then
+                    local activePath = not goalMoved and (d.reverseCount or 0) == 0 and not d.areaCut
+                        and d.path ~= nil and d.waypoint <= #d.path
+                        and flat(d.path[#d.path], closest) <= WAYPOINT_REACHED
+                    if flat(closest, position) > WAYPOINT_REACHED or outsideBounds then
+                        routeGoal = closest
+                        Stats.Add("driveClosestReachableRedirects")
+                    elseif activePath then
+                        keepActivePath = true
+                    elseif (d.pathFailures or 0) >= 1 or d.holdingClosest == true then
+                        holdAtClosest = true
+                    elseif goalMoved then
+                        d.path = nil
+                        d.routeStuck = false
+                    end
+                end
+            end
+        end
+        if keepActivePath then
+            d.holdingClosest = false
+            d.narrowNext = false
+            d.pathGoal = d.goal
+            d.repathTimer = 8.0
+        elseif holdAtClosest then
+            d.path = nil
+            d.pathFailures = 0
+            d.routeStuck = false
+            d.holdingClosest = true
+            d.narrowNext = false
+            d.pathGoal = d.goal
+            d.repathTimer = 8.0
+        else
+            d.holdingClosest = false
+            d.requestWide = not d.narrowNext
+            d.narrowNext = false
+            d.request = NavMesh:RequestPath(position, routeGoal, math.random(1, 1000000), d.requestWide, true)
+            d.requestGoal = d.goal
+            d.pathGoal = d.goal
+            d.repathTimer = 8.0
+        end
     end
     if d.request ~= 0 then
         local state, points = NavMesh:TakePath(d.request)
         if state ~= "pending" then
+            local staleRequest = d.requestGoal ~= nil and flat(d.goal, d.requestGoal) > 15
             d.request = 0
-            -- An amphibian in deeper surf/water (not already on dry/shallow beach NavMesh) with no NavMesh route
-            -- sails straight onto dry beach after SURF_RESWIM_COOLDOWN; on a ship deck or shoreline with a cross-water
-            -- goal, enters forceSail deck drop.
-            local surfHere = d.amphibious and Water.Surface(position) or nil
-            local surfDepth = surfHere and Water.Depth(position.x, surfHere, position.z) or 0.0
-            local dryBeach = d.amphibious and isDryOnMesh(position, surfHere, surfDepth)
-            local waterHull = d.amphibious and inWaterHull(position, 0.7)
-            local inSurf = waterHull and not dryBeach
-            local reswimReady = d.ashoreAt == nil or (Clock.now - d.ashoreAt >= SURF_RESWIM_COOLDOWN)
-            local noOrShortRoute = state == "failed"
-                or (state == "partial" and points and (#points < 2 or (#points > 0 and flat(points[#points], d.goal) > 50)))
-            local canReswim = (inSurf and reswimReady) or (not d.sailed)
-                or (d.ashoreAt ~= nil and Clock.now - d.ashoreAt > 15.0 and flat(position, d.goal) > 80.0)
-            local switchedToSail = false
-            if d.amphibious and d.ashore and canReswim and not d.forceSail and noOrShortRoute then
-                if inSurf then
-                    d.ashore, d.sailed, d.forceSail, d.surfReswim, d.landing = false, true, false, true, nil
-                    d.sailFrom, d.sailStart = position, Clock.now
-                    d.pathFailures, d.routeStuck, d.stuckTimer, d.reverseCount, d.path, d.lastTry = 0, false, 0.0, 0, nil, false
-                    switchedToSail = true
-                    Stats.Add("amphibiansSurfReswim")
-                    Log.Limited("boat course", string.format("%s's %s in surf at [%.1f, %.1f, %.1f] has no route (%s) - driving ashore",
-                        bot.name, d.typeName, position.x, position.y, position.z, state))
-                elseif surfHere and not waterHull and position.y - surfHere < 8 then
-                    d.forceSail, d.ashore, d.sailed, d.surfReswim, d.inTime = true, false, false, false, BOARD_WAIT
-                    d.pathFailures, d.routeStuck, d.stuckTimer, d.reverseCount, d.path = 0, false, 0.0, 0, nil
-                    -- The partial route ends at the deck's ramp / edge, the way off: driven to its end first.
-                    if state == "partial" and points and #points > 0 then
-                        d.deckPath, d.deckWaypoint = points, 1
+            d.requestGoal = nil
+            local switchedToSail = staleRequest
+            if staleRequest then
+                d.repathTimer = 0.0
+            elseif d.amphibious and d.ashore and not d.forceSail then
+                -- An amphibian in deeper surf/water (not already on dry/shallow beach NavMesh) with no NavMesh route
+                -- sails straight onto dry beach after SURF_RESWIM_COOLDOWN; on a ship deck or shoreline with a cross-water
+                -- goal, enters forceSail deck drop.
+                local surfHere = Water.Surface(position)
+                local surfDepth = surfHere and Water.Depth(position.x, surfHere, position.z) or 0.0
+                local driveTeam = bot.player and bot.player.teamId
+                local dryLandHere = ((not surfHere or surfDepth < 0.7) and (Water.OnLand(position) and true or false)
+                    or nearDryMesh(position, surfHere, DRIVE_OPT.BOAT_HULL_SNAP_MAX, driveTeam)) and true or false
+                local dryBeach = isDryOnMesh(position, surfHere, surfDepth, dryLandHere)
+                local waterHull = inWaterHull(position, 0.7)
+                local inSurf = waterHull and not dryBeach
+                local reswimReady = (d.ashoreAt == nil or (Clock.now - d.ashoreAt >= SURF_RESWIM_COOLDOWN))
+                    and canSurfReswimRetry(d, position)
+                local noOrShortRoute = state == "failed"
+                    or (state == "partial" and points and (#points < 2 or (#points > 0 and flat(points[#points], d.goal) > 50)))
+                local canReswim = (inSurf and reswimReady) or (not d.sailed)
+                    or (d.ashoreAt ~= nil and Clock.now - d.ashoreAt > 15.0 and flat(position, d.goal) > 80.0)
+                if canReswim and noOrShortRoute then
+                    if inSurf and reswimReady then
+                        d.surfReswimTries = (d.surfReswimTries or 0) + 1
+                        d.surfReswimOrigin = d.surfReswimOrigin or position
+                        d.ashore, d.sailed, d.forceSail, d.surfReswim = false, true, false, true
+                        d.exitAstern, d.exitPoint, d.exitDrop = false, nil, false
+                        clearLandingState(d)
+                        d.sailFrom, d.sailStart = position, Clock.now
+                        d.pathFailures, d.routeStuck, d.stuckTimer, d.reverseCount, d.path, d.lastTry = 0, false, 0.0, 0, nil, false
+                        switchedToSail = true
+                        Stats.Add("amphibiansSurfReswim")
+                        Log.Limited("boat course", string.format("%s's %s in surf at [%.1f, %.1f, %.1f] has no route (%s) - driving ashore",
+                            bot.name, d.typeName, position.x, position.y, position.z, state))
+                    elseif canDeckSail(d, position) and surfHere and not waterHull and position.y - surfHere < DRIVE_OPT.SHIP_DECK_MAX_HEIGHT then
+                        d.forceSail, d.ashore, d.sailed, d.surfReswim, d.inTime = true, false, false, false, BOARD_WAIT
+                        clearLandingState(d)
+                        d.pathFailures, d.routeStuck, d.stuckTimer, d.reverseCount, d.path = 0, false, 0.0, 0, nil
+                        -- The partial route ends at the deck's ramp / edge, the way off: driven to its end first.
+                        if state == "partial" and points and #points > 0 then
+                            d.deckPath, d.deckWaypoint = points, 1
+                        end
+                        switchedToSail = true
+                        Stats.Add("amphibiansOffDeck")
+                        Log.Limited("boat course", string.format("%s's %s on a deck at [%.1f, %.1f, %.1f] (%.1f m over the water) has no route (%s) - sailing",
+                            bot.name, d.typeName, position.x, position.y, position.z, position.y - surfHere, state))
                     end
-                    switchedToSail = true
-                    Stats.Add("amphibiansOffDeck")
-                    Log.Limited("boat course", string.format("%s's %s on a deck at [%.1f, %.1f, %.1f] (%.1f m over the water) has no route (%s) - sailing",
-                        bot.name, d.typeName, position.x, position.y, position.z, position.y - surfHere, state))
                 end
             end
             if not switchedToSail then
@@ -2327,7 +3014,8 @@ local function drive(bot, deltaTime, alive)
                     d.typeName, position.x, position.y, position.z))
             end
         end
-        target, parked = d.deckPath and d.deckPath[d.deckWaypoint] or d.exitPoint or d.shipClearPoint or d.landing, false
+        local sailTarget = d.deckPath and d.deckPath[d.deckWaypoint] or d.exitPoint or d.shipClearPoint or d.landing
+        target, parked = sailTarget or position, sailTarget == nil
     end
     -- The driver outside the combat area: straight back in, to Bounds' walk-back spot (Bounds only walks soldiers on foot).
     -- (A boat too, once out of its ship: they drift over the line on their way to the landing.)
@@ -2337,160 +3025,242 @@ local function drive(bot, deltaTime, alive)
     end
     local move = bot.move
 
-    -- Every PROG_PERIOD s (3.5 s while sailing): under 1.5 m from the last mark (or creeping with no progress) -> back off.
-    -- Pause progress timing during an active reverse/pivot so the hull always gets a full forward window afterward!
+    -- Every PROG_PERIOD s (3.5 s while sailing, AMPHIB_WATER_PROG_PERIOD for an amphibian floating in clear water):
+    -- under 1.5 m from the last mark (or creeping with no progress) -> back off.
+    -- Pause progress timing during an active reverse/pivot so the hull always gets a full forward window afterward.
     local goalDistance = flat(position, d.goal)
+    if d.progressTimer <= 0.0 then
+        d.waterProgGrace = false
+    end
     d.progressTimer += deltaTime
     if parked or d.reverseTimer > 0 or d.pivotTimer > 0 or (d.calPhase or 0) > 0 then
-        d.progressTimer, d.progressMark = 0.0, position
+        d.progressTimer, d.progressMark, d.waterProgGrace = 0.0, position, false
+        if parked or d.reverseTimer > 0 or d.pivotTimer > 0 then
+            d.convoyBackTimer, d.convoyBackId, d.convoyBackTurn = 0.0, nil, nil
+            d.convoyWaitTimer, d.convoyWaitId, d.convoyWaitSwaps, d.convoyWaitMark = 0.0, nil, 0, nil
+            d.convoyEscalate, d.convoyEscalateId, d.convoyEscalateMark = false, nil, nil
+        end
     end
     local progPeriod = sailing and 3.5 or PROG_PERIOD
-    local resetMoved = sailing and 1.5 or 2.0
-    -- Fast steep-slope traction-stall detector: if pitched past climbable grade (>17.5 deg wheeled / >19.9 deg tracked)
-    -- with speed collapsed < 1.4 m/s for 0.55 s, trigger contour-aligned K-turn immediately instead of grinding 2 s!
+    local convoyForced = false
+    if d.convoyEscalate then
+        local escId = d.convoyEscalateId
+        local escMark = d.convoyEscalateMark
+        d.convoyEscalate, d.convoyEscalateId, d.convoyEscalateMark = false, nil, nil
+        local forwardFromWait = escMark
+            and ((position.x - escMark.x) * fwdX + (position.z - escMark.z) * fwdZ) or 0.0
+        local sameStillBlocking = false
+        if not parked and not sailing and fwdLength > 1e-3 and forwardFromWait < DRIVE_OPT.CONVOY_PROGRESS_DIST then
+            local _, _, curBlocker = nearbyVehicleAvoidance(v, fwdX, fwdZ, bot.player.teamId)
+            local multiStagnant = (d.convoyWaitSwaps or 0) >= DRIVE_OPT.CONVOY_STAGNANT_SWAPS
+            sameStillBlocking = curBlocker ~= nil
+                and curBlocker.friendly
+                and (curBlocker.id == escId or multiStagnant)
+                and (curBlocker.stationary or curBlocker.headOn or curBlocker.otherBacking)
+                and curBlocker.gap < math.max(curBlocker.safeGap, DRIVE_OPT.CONVOY_CLEAR_GAP + 3.5)
+        end
+        if sameStillBlocking then
+            convoyForced = true
+            d.waterProgGrace = false
+        else
+            d.progressTimer, d.progressMark, d.blockedWait, d.waterProgGrace = 0.0, position, 0.0, false
+            d.convoyWaitTimer, d.convoyWaitId, d.convoyWaitSwaps, d.convoyWaitMark = 0.0, nil, 0, nil
+        end
+    end
+    -- Steep-slope traction-stall detector: if pitched past climbable grade (>17.5 deg wheeled / >19.9 deg tracked)
+    -- with speed below SLOPE_STALL_SPEED for SLOPE_STALL_WAIT s, trigger a contour-aligned K-turn instead of grinding.
     local fwdPitchY = forward.y / math.max(fwdLength, 1e-3)
-    local stallPitchLimit = d.tracked and 0.34 or 0.30
+    local stallPitchLimit = d.tracked and DRIVE_OPT.SLOPE_STALL_TRACKED_PITCH or DRIVE_OPT.SLOPE_STALL_WHEELED_PITCH
+    local slopeSpeed = (v.velocityX ~= nil or v.velocityZ ~= nil)
+        and ((v.velocityX or 0.0) * fwdX + (v.velocityZ or 0.0) * fwdZ)
+        or (d.speed or 0.0)
+    local slopeStallTriggered = false
     if not sailing and not parked and d.reverseTimer <= 0 and d.pivotTimer <= 0 and (d.calPhase or 0) == 0
-        and fwdPitchY > stallPitchLimit and (d.speed or 0) < 1.4 and (outsideReturn or goalDistance > 8) then
+        and (d.convoyWaitTimer or 0.0) <= 0.0 and (d.convoyBackTimer or 0.0) <= 0.0
+        and (d.lastThrottle or 1.0) > DRIVE_OPT.SLOPE_STALL_MIN_THROTTLE
+        and fwdPitchY > stallPitchLimit and slopeSpeed < DRIVE_OPT.SLOPE_STALL_SPEED and (outsideReturn or goalDistance > 8)
+        and not crewedVehicleAhead(v) then
         d.slopeStallTimer = (d.slopeStallTimer or 0.0) + deltaTime
-        if d.slopeStallTimer >= 0.55 then
+        if d.slopeStallTimer >= DRIVE_OPT.SLOPE_STALL_WAIT then
             d.slopeStallTimer = 0.0
-            d.progressTimer = progPeriod + 0.1
             d.progressMark = position
+            slopeStallTriggered = true
         end
     else
         d.slopeStallTimer = 0.0
     end
-    if d.progressTimer > progPeriod then
+    local inWaterGrace = d.waterProgGrace == true
+    local effectiveProgPeriod = inWaterGrace and DRIVE_OPT.AMPHIB_WATER_PROG_PERIOD or progPeriod
+    if d.progressTimer > effectiveProgPeriod or slopeStallTriggered then
         local moved = flat(position, d.progressMark)
-        local creepStuck = not (sailing and moved >= 2.5)
-            and d.stuckTimer > (sailing and 14 or 8) * ((d.creepReverses or 0) + 1)
+        local waterMode = sailing or inWaterGrace
+        local resetMoved = waterMode and 1.5 or 2.0
+        local creepStuck = not (waterMode and moved >= DRIVE_OPT.AMPHIB_WATER_CREEP_MOVED)
+            and d.stuckTimer > (waterMode and DRIVE_OPT.AMPHIB_WATER_CREEP_TIME or 8) * ((d.creepReverses or 0) + 1)
             and (d.creepReverses or 0) < 2
-        if moved < 1.5 and d.blockedWait < 6 and crewedVehicleAhead(v) then
+        local deferredWaterGrace = false
+        if moved < 1.5 and d.blockedWait < DRIVE_OPT.BLOCKED_WAIT_MAX and crewedVehicleAhead(v) then
             if d.blockedWait == 0 then
                 Stats.Add("driveBlockedWaits")
             end
             d.blockedWait += d.progressTimer
         elseif (moved < 1.5 or creepStuck)
             and d.reverseTimer <= 0 and d.pivotTimer <= 0 and (sailing or outsideReturn or goalDistance > 8) then
-            if moved >= 1.5 then
-                d.creepReverses = (d.creepReverses or 0) + 1
-            end
-            d.blockedWait = 0.0
-            -- (Diagnostics: what holds it - rays ahead low and high, and the ground 4 m ahead; driveBlock_* stats.)
-            local pitchThresh = d.tracked and STEEP_TRACKED_PITCH or STEEP_WHEELED_PITCH
-            local steepStall = (forward.y / math.max(fwdLength, 1e-3)) > pitchThresh
+            -- Probe ahead once before committing to a backoff: an amphibious hull floating in clear open water
+            -- (no obstacle hit, low pitch, no steep step) uses the longer water progress window and water creep
+            -- thresholds so slow water acceleration does not trigger false reverses.
+            local pitchThresh = d.tracked and DRIVE_OPT.STEEP_TRACKED_PITCH or DRIVE_OPT.STEEP_WHEELED_PITCH
+            local steepStall = fwdPitchY > pitchThresh
+            local low, high, step, kind
             if fwdLength > 1e-3 then
                 local diagOff = math.max(2.5, hullProbeSpec(d))
                 local lowDist = rayClearDist(position.x + fwdX * diagOff, position.y + 0.4, position.z + fwdZ * diagOff, fwdX, fwdZ, 5.0)
                 local highDist = rayClearDist(position.x + fwdX * diagOff, position.y + 2.0, position.z + fwdZ * diagOff, fwdX, fwdZ, 5.0)
-                local low = lowDist < 4.95 and lowDist or nil
-                local high = highDist < 4.95 and highDist or nil
+                low = lowDist < 4.95 and lowDist or nil
+                high = highDist < 4.95 and highDist or nil
                 local groundOff = math.max(4.0, diagOff + 1.5)
                 local top = vector.create(position.x + fwdX * groundOff, position.y + 4, position.z + fwdZ * groundOff)
                 local ground = RaycastManager:Raycast(top, vector.create(top.x, top.y - 8, top.z), PROBE_FLAGS)
-                local step = ground and ground.position.y - position.y or nil
-                if step and (step > (d.tracked and 2.1 or 1.65) or (not high and step > (d.tracked and STEEP_TRACKED_STEP or STEEP_WHEELED_STEP))) then
+                step = ground and ground.position.y - position.y or nil
+                if step and (step > (d.tracked and 2.1 or 1.65) or (not high and step > (d.tracked and DRIVE_OPT.STEEP_TRACKED_STEP or DRIVE_OPT.STEEP_WHEELED_STEP))) then
                     steepStall = true
                 end
-                local kind = high and "wall" or low and "low" or step and step > 1 and "step" or step and step < -2 and "drop" or "clear"
-                d.lastBlock = string.format("%s (low %s, high %s, ground %s m, pitch %.0f deg, %.1f m moved, %s)", kind,
-                    low and string.format("%.1f m", low) or "-", high and string.format("%.1f m", high) or "-",
-                    step and string.format("%+.1f", step) or "-", math.deg(math.asin(math.clamp(forward.y, -1, 1))), moved,
-                    d.lastMode or "forward")
-                Stats.Add("driveBlock_" .. kind)
-                Log.Limited("drive block", string.format("%s's %s at [%.1f, %.1f, %.1f] backs off: %s", bot.name, d.typeName,
-                    position.x, position.y, position.z, d.lastBlock))
+                kind = high and "wall" or low and "low" or step and step > 1 and "step" or step and step < -2 and "drop" or "clear"
             end
-            -- Probe open room left vs right so every hull executes an informed K-turn arc into the open lane.
-            -- Watercraft start probes past the 11 m bow and 1.5 m up (clearing waves and own ramp).
-            local prevReverseTurn = d.reverseTurn
-            local chosenTurn = math.random() < 0.5 and -1.0 or 1.0
-            if fwdLength > 1e-3 then
-                local c, s = math.cos(0.58), math.sin(0.58)
-                -- +turn swings nose LEFT (-angle in atan2(x,z)); in XZ, left of (fwdX,fwdZ) is (-fwdZ, fwdX).
-                local ldx, ldz = fwdX * c - fwdZ * s, fwdX * s + fwdZ * c
-                local rdx, rdz = fwdX * c + fwdZ * s, -fwdX * s + fwdZ * c
-                local probeOff, _, probeH = hullProbeSpec(d)
-                local py = position.y + (sailing and 1.5 or probeH)
-                local leftRoom = rayClearDist(position.x + ldx * probeOff, py, position.z + ldz * probeOff, ldx, ldz, 14.0)
-                local rightRoom = rayClearDist(position.x + rdx * probeOff, py, position.z + rdz * probeOff, rdx, rdz, 14.0)
-                local tx, tz = target.x - position.x, target.z - position.z
-                local wpErr = math.atan2(fwdX * tz - fwdZ * tx, fwdX * tx + fwdZ * tz)
-                local scoreL = leftRoom + (wpErr > 0 and 2.5 or 0.0)
-                local scoreR = rightRoom + (wpErr < 0 and 2.5 or 0.0)
-                if math.abs(scoreL - scoreR) > 0.8 then
-                    chosenTurn = scoreL >= scoreR and 1.0 or -1.0
-                    Stats.Add("drivePivotsProbed")
-                end
-                -- On a steep hillside stall, bias the escape turn toward the LOWER/gentler lateral side so we align
-                -- along the contour onto a road instead of backing off and climbing straight back up the cliff!
-                if steepStall and not sailing then
-                    local gL = RaycastManager:Raycast(
-                        vector.create(position.x - fwdZ * 6.0, position.y + 4.0, position.z + fwdX * 6.0),
-                        vector.create(position.x - fwdZ * 6.0, position.y - 6.0, position.z + fwdX * 6.0), PROBE_FLAGS)
-                    local gR = RaycastManager:Raycast(
-                        vector.create(position.x + fwdZ * 6.0, position.y + 4.0, position.z - fwdX * 6.0),
-                        vector.create(position.x + fwdZ * 6.0, position.y - 6.0, position.z - fwdX * 6.0), PROBE_FLAGS)
-                    if gL and gR and math.abs(gL.position.y - gR.position.y) > 0.55 then
-                        chosenTurn = (gL.position.y < gR.position.y) and 1.0 or -1.0
-                    end
-                end
-                if d.reverseCount >= 1 and not steepStall and math.abs(scoreL - scoreR) < 4.5
-                    and prevReverseTurn and prevReverseTurn ~= 0 then
-                    chosenTurn = -prevReverseTurn -- alternate against the previous attempt when the opposite side isn't tightly blocked
-                end
-            elseif d.reverseCount >= 1 and prevReverseTurn and prevReverseTurn ~= 0 then
-                chosenTurn = -prevReverseTurn
-            end
-            d.reverseTurn = chosenTurn
-            if sailing then
-                d.reverseTimer = 2.5 + math.min(d.reverseCount, 2)
-                -- Set a lateral bypass waypoint toward the probed open side so after backing off a warship/reef
-                -- (when still >45 m offshore), the boat arcs cleanly around it instead of ramming the same spot.
-                if not d.exitPoint and not d.deckPath and d.landing and flat(position, d.landing) > 45.0 and fwdLength > 1e-3 then
-                    -- Left of (fwdX, fwdZ) is (-fwdZ, fwdX); +reverseTurn = left, -reverseTurn = right.
-                    local sx, sz = -fwdZ * d.reverseTurn, fwdX * d.reverseTurn
-                    local cand = vector.create(position.x + sx * 38.0 + fwdX * 18.0, position.y, position.z + sz * 38.0 + fwdZ * 18.0)
-                    if not Bounds.IsOutside(cand, bot.player.teamId) then
-                        d.shipClearPoint = cand
-                        d.shipClearUntil = Clock.now + d.reverseTimer + 10.0
-                    end
-                end
-                if d.tracked and d.reverseCount % 2 == 1 and not d.exitDrop then
-                    -- Tracked amphibian on a tight ship deck: pivot in place instead of backing into the rear bulkhead
-                    -- (skipped during a straight bow-ramp drop so an 8 m LVT never wedges 90 deg across the LST!).
-                    d.reverseTimer = 0.0
-                    d.pivotTimer = 2.5
-                    d.pivotStartDur = 2.5
-                elseif d.exitDrop then
-                    -- On a narrow bow-ramp launch: back straight up gently instead of spinning sideways into bulkheads.
-                    d.reverseTimer = 1.4
-                    d.reverseTurn = 0.0
-                end
+            local amphibOpenWater = d.amphibious
+                and not slopeStallTriggered
+                and not convoyForced
+                and fwdLength > 1e-3
+                and math.abs(fwdPitchY) <= DRIVE_OPT.AMPHIB_WATER_MAX_PITCH
+                and not low and not high
+                and (not step or step <= DRIVE_OPT.AMPHIB_WATER_MAX_STEP)
+                and not crewedVehicleAhead(v)
+                and inWaterHull(position, DRIVE_OPT.AMPHIB_WATER_DEPTH)
+            local waterCreepStuck = amphibOpenWater
+                and not (moved >= DRIVE_OPT.AMPHIB_WATER_CREEP_MOVED)
+                and d.stuckTimer > DRIVE_OPT.AMPHIB_WATER_CREEP_TIME * ((d.creepReverses or 0) + 1)
+                and (d.creepReverses or 0) < 2
+            if amphibOpenWater and moved >= 1.5 and not waterCreepStuck then
+                d.reverseCount, d.blockedWait = 0, 0.0
+                Stats.Add("amphibiansWaterGrace")
+            elseif amphibOpenWater and not inWaterGrace and d.progressTimer < DRIVE_OPT.AMPHIB_WATER_PROG_PERIOD then
+                d.waterProgGrace = true
+                deferredWaterGrace = true
+                Stats.Add("amphibiansWaterGrace")
             else
-                d.reverseTimer = (steepStall and 2.6 or 1.6) + math.min(d.reverseCount, 2) * 0.6
-                -- Tracked hulls on land: back up 1.0 s FIRST to pull front corners clear of walls/bollards, THEN pivot!
-                if d.tracked and d.reverseCount % 2 == 1 and not steepStall then
-                    d.reverseTimer = 1.0
-                    d.pivotTimer = 1.6
-                    d.pivotStartDur = 1.6
+                if moved >= 1.5 then
+                    d.creepReverses = (d.creepReverses or 0) + 1
                 end
-            end
-            d.smoothAvoid = 0.0
-            d.reverseCount += 1
-            if not sailing and fwdLength > 1e-3 then
-                if steepStall then
-                    d.slopeReplans = 0
+                d.blockedWait = 0.0
+                if fwdLength > 1e-3 then
+                    d.lastBlock = string.format("%s (low %s, high %s, ground %s m, pitch %.0f deg, %.1f m moved, %s)", kind,
+                        low and string.format("%.1f m", low) or "-", high and string.format("%.1f m", high) or "-",
+                        step and string.format("%+.1f", step) or "-", math.deg(math.asin(math.clamp(forward.y, -1, 1))), moved,
+                        d.lastMode or "forward")
+                    Stats.Add("driveBlock_" .. kind)
+                    Log.Limited("drive block", string.format("%s's %s at [%.1f, %.1f, %.1f] backs off: %s", bot.name, d.typeName,
+                        position.x, position.y, position.z, d.lastBlock))
                 end
-                NavMesh:MarkBlocked(vector.create(position.x + fwdX * 4, position.y, position.z + fwdZ * 4), 3.0, 60)
+                -- Probe open room left vs right so every hull executes an informed K-turn arc into the open lane.
+                -- Watercraft start probes past the 11 m bow and 1.5 m up (clearing waves and own ramp).
+                local prevReverseTurn = d.reverseTurn
+                local chosenTurn = math.random() < 0.5 and -1.0 or 1.0
+                if fwdLength > 1e-3 then
+                    local c, s = math.cos(0.58), math.sin(0.58)
+                    -- +turn swings nose LEFT (-angle in atan2(x,z)); in XZ, left of (fwdX,fwdZ) is (-fwdZ, fwdX).
+                    local ldx, ldz = fwdX * c - fwdZ * s, fwdX * s + fwdZ * c
+                    local rdx, rdz = fwdX * c + fwdZ * s, -fwdX * s + fwdZ * c
+                    local probeOff, _, probeH = hullProbeSpec(d)
+                    local py = position.y + (sailing and 1.5 or probeH)
+                    local leftRoom = rayClearDist(position.x + ldx * probeOff, py, position.z + ldz * probeOff, ldx, ldz, 14.0)
+                    local rightRoom = rayClearDist(position.x + rdx * probeOff, py, position.z + rdz * probeOff, rdx, rdz, 14.0)
+                    local tx, tz = target.x - position.x, target.z - position.z
+                    local wpErr = math.atan2(fwdX * tz - fwdZ * tx, fwdX * tx + fwdZ * tz)
+                    local scoreL = leftRoom + (wpErr > 0 and 2.5 or 0.0)
+                    local scoreR = rightRoom + (wpErr < 0 and 2.5 or 0.0)
+                    if math.abs(scoreL - scoreR) > 0.8 then
+                        chosenTurn = scoreL >= scoreR and 1.0 or -1.0
+                        Stats.Add("drivePivotsProbed")
+                    end
+                    -- On a steep hillside stall, bias the escape turn toward the LOWER/gentler lateral side so we align
+                    -- along the contour onto a road instead of backing off and climbing straight back up the cliff.
+                    if steepStall and not sailing then
+                        local gL = RaycastManager:Raycast(
+                            vector.create(position.x - fwdZ * 6.0, position.y + 4.0, position.z + fwdX * 6.0),
+                            vector.create(position.x - fwdZ * 6.0, position.y - 6.0, position.z + fwdX * 6.0), PROBE_FLAGS)
+                        local gR = RaycastManager:Raycast(
+                            vector.create(position.x + fwdZ * 6.0, position.y + 4.0, position.z - fwdX * 6.0),
+                            vector.create(position.x + fwdZ * 6.0, position.y - 6.0, position.z - fwdX * 6.0), PROBE_FLAGS)
+                        if gL and gR and math.abs(gL.position.y - gR.position.y) > 0.55 then
+                            chosenTurn = (gL.position.y < gR.position.y) and 1.0 or -1.0
+                        end
+                    end
+                    if d.reverseCount >= 1 and not steepStall and math.abs(scoreL - scoreR) < 4.5
+                        and prevReverseTurn and prevReverseTurn ~= 0 then
+                        chosenTurn = -prevReverseTurn -- alternate against the previous attempt when the opposite side isn't tightly blocked
+                    end
+                elseif d.reverseCount >= 1 and prevReverseTurn and prevReverseTurn ~= 0 then
+                    chosenTurn = -prevReverseTurn
+                end
+                d.reverseTurn = chosenTurn
+                if sailing then
+                    d.reverseTimer = 2.5 + math.min(d.reverseCount, 2)
+                    -- Set a lateral bypass waypoint toward the probed open side so after backing off a warship/reef
+                    -- (when still >45 m offshore), the boat arcs cleanly around it instead of ramming the same spot.
+                    if not d.exitPoint and not d.deckPath and d.landing and flat(position, d.landing) > 45.0 and fwdLength > 1e-3 then
+                        -- Left of (fwdX, fwdZ) is (-fwdZ, fwdX); +reverseTurn = left, -reverseTurn = right.
+                        local sx, sz = -fwdZ * d.reverseTurn, fwdX * d.reverseTurn
+                        local cand = vector.create(position.x + sx * 38.0 + fwdX * 18.0, position.y, position.z + sz * 38.0 + fwdZ * 18.0)
+                        if not Bounds.IsOutside(cand, bot.player.teamId) then
+                            d.shipClearPoint = cand
+                            d.shipClearUntil = Clock.now + d.reverseTimer + 10.0
+                        end
+                    end
+                    if d.tracked and d.reverseCount % 2 == 1 and not d.exitDrop then
+                        -- Tracked amphibian on a tight ship deck: pivot in place instead of backing into the rear bulkhead
+                        -- (skipped during a straight bow-ramp drop so an 8 m LVT never wedges 90 deg across the LST).
+                        d.reverseTimer = 0.0
+                        d.pivotTimer = 2.5
+                        d.pivotStartDur = 2.5
+                    elseif d.exitDrop then
+                        -- On a narrow bow-ramp launch: back straight up gently instead of spinning sideways into bulkheads.
+                        d.reverseTimer = 1.4
+                        d.reverseTurn = 0.0
+                    end
+                else
+                    d.reverseTimer = (steepStall and 2.6 or 1.6) + math.min(d.reverseCount, 2) * 0.6
+                    -- Tracked hulls on land: back up 1.0 s first to pull front corners clear of walls/bollards, then pivot.
+                    if d.tracked and d.reverseCount % 2 == 1 and not steepStall then
+                        d.reverseTimer = 1.0
+                        d.pivotTimer = 1.6
+                        d.pivotStartDur = 1.6
+                    end
+                end
+                d.smoothAvoid = 0.0
+                d.convoyBackTimer, d.convoyBackId, d.convoyBackTurn = 0.0, nil, nil
+                d.convoyWaitTimer, d.convoyWaitSwaps, d.convoyWaitMark = 0.0, 0, position
+                d.convoyEscalate, d.convoyEscalateId, d.convoyEscalateMark = false, nil, nil
+                d.reverseCount += 1
+                if not sailing and fwdLength > 1e-3 then
+                    if steepStall then
+                        d.slopeReplans = 0
+                    end
+                    if not convoyForced and not crewedVehicleAhead(v, 6.0) then
+                        local blockPos = vector.create(position.x + fwdX * 4, position.y, position.z + fwdZ * 4)
+                        if not isShipDeckBlockedArea(d, position, blockPos) then
+                            NavMesh:MarkBlocked(blockPos, 3.0, 60)
+                        end
+                    end
+                end
+                d.repathTimer = 0.0 -- (a new route round it once it has backed off)
+                Stats.Add("driveReverses")
             end
-            d.repathTimer = 0.0 -- (a new route round it once it has backed off)
-            Stats.Add("driveReverses")
         elseif moved >= resetMoved and d.reverseTimer <= 0 and d.pivotTimer <= 0 then
             d.reverseCount, d.blockedWait = 0, 0.0
         end
-        d.progressMark, d.progressTimer = position, 0.0
+        if not deferredWaterGrace then
+            d.progressMark, d.progressTimer, d.waterProgGrace = position, 0.0, false
+        end
     end
     local heading = math.atan2(fwdX, fwdZ)
     local fwdSlopeY = math.clamp(forward.y / math.max(fwdLength, 1e-3), -0.05, 0.48)
@@ -2501,14 +3271,19 @@ local function drive(bot, deltaTime, alive)
         -- K-turn forward/pivot instead of grinding backwards into the opposite building.
         if not sailing and fwdLength > 1e-3 and sampleRearClearance(d, position, fwdX, fwdZ, backSlopeY) < 1.2 then
             d.reverseTimer = 0.0
+            d.convoyBackTimer, d.convoyBackId, d.convoyBackTurn = 0.0, nil, nil
+            d.convoyWaitTimer, d.convoyWaitSwaps, d.convoyWaitMark = 0.0, 0, position
+            d.convoyEscalate, d.convoyEscalateId, d.convoyEscalateMark = false, nil, nil
             if d.tracked and d.pivotTimer <= 0 then
                 -- Tracked hull pinched front-and-rear (wall or tailgating tank): pivot in place instead of slamming
-                -- straight forward back into the front wall and bailing!
+                -- straight forward back into the front wall and bailing.
                 d.pivotTimer = 1.8
                 d.pivotStartDur = 1.8
             end
-            move.forward = (d.pivotTimer > 0) and 0.0 or 0.55
-            move.turn = d.reverseTurn
+            if d.pivotTimer > 0 then
+                move.forward = 0.0
+                move.turn = d.reverseTurn
+            end
         else
             -- K-turn reverse arc (constant reverse steering polarity).
             move.forward, move.turn = -0.88, -d.reverseTurn * 0.95
@@ -2516,12 +3291,11 @@ local function drive(bot, deltaTime, alive)
     elseif d.pivotTimer > 0 then
         d.pivotTimer -= deltaTime
         move.forward, move.turn = 0.0, d.reverseTurn -- track-pivot after pulling clear
-        -- Early-exit pivot: once rotated at least 0.45 s and the swept front corridor opens >= 4.5 m, drive out!
+        -- Early-exit pivot: once rotated at least 0.45 s and the swept front corridor opens >= 4.5 m, drive out.
         if not sailing and fwdLength > 1e-3 and d.pivotTimer < ((d.pivotStartDur or 1.6) - 0.45) then
             local pL, pM, pR = sampleBumperClearance(d, position, fwdX, fwdZ, heading, 6.0, fwdSlopeY)
             if math.min(pL, math.min(pM, pR)) >= 4.5 then
                 d.pivotTimer = 0.0
-                move.forward, move.turn = 0.65, 0.0
             end
         end
     end
@@ -2529,22 +3303,42 @@ local function drive(bot, deltaTime, alive)
     -- Pure-Pursuit lookahead + cached 3-bumper obstacle avoidance + PD yaw-rate steering (ground driving).
     local aim = target
     if not sailing and not parked and not outsideReturn and d.path and d.waypoint <= #d.path then
-        local lookDist = math.clamp(LOOK_BASE + math.max(d.speed or 0, 0) * LOOK_SPEED_GAIN, LOOK_BASE, LOOK_MAX)
+        local lookDist = math.clamp(DRIVE_OPT.LOOK_BASE + math.max(d.speed or 0, 0) * DRIVE_OPT.LOOK_SPEED_GAIN, DRIVE_OPT.LOOK_BASE, DRIVE_OPT.LOOK_MAX)
         aim = purePursuitTarget(d.path, d.waypoint, position, lookDist) or target
     end
 
     local error = 0.0
     local gx, gz = aim.x - position.x, aim.z - position.z
     local aimDistance = math.sqrt(gx * gx + gz * gz)
-    local yawRate = (d.lastHeading and deltaTime > 1e-4) and (wrapPi(heading - d.lastHeading) / deltaTime) or 0.0
-    d.smoothYawRate = (d.smoothYawRate or 0.0) + (yawRate - (d.smoothYawRate or 0.0)) * 0.4
+    -- Gate yaw-rate sampling on v.at when using 4 Hz Vehicles.Find snapshots so a 0.25 s heading step is not divided
+    -- by a 30 Hz deltaTime (7.5x magnification); live 30 Hz transform.forward or mocks without v.at sample per tick.
+    if not liveForward and v.at ~= nil then
+        if d.yawAt == nil or d.yawHeading == nil then
+            d.yawHeading, d.yawAt, d.smoothYawRate = heading, v.at, 0.0
+        elseif v.at > d.yawAt + 1e-4 then
+            local sampleDt = v.at - d.yawAt
+            local rawYaw = math.clamp(wrapPi(heading - d.yawHeading) / sampleDt, -DRIVE_OPT.YAW_RATE_CAP, DRIVE_OPT.YAW_RATE_CAP)
+            d.smoothYawRate = (d.smoothYawRate or 0.0) + (rawYaw - (d.smoothYawRate or 0.0)) * 0.5
+            d.yawHeading, d.yawAt = heading, v.at
+        end
+    else
+        local rawYaw = (d.yawHeading and deltaTime > 1e-4)
+            and math.clamp(wrapPi(heading - d.yawHeading) / deltaTime, -DRIVE_OPT.YAW_RATE_CAP, DRIVE_OPT.YAW_RATE_CAP)
+            or 0.0
+        d.smoothYawRate = (d.smoothYawRate or 0.0) + (rawYaw - (d.smoothYawRate or 0.0)) * 0.4
+        d.yawHeading, d.yawAt = heading, Clock.now
+    end
 
     local vehBlocker = nil
+    local convoyYieldBacking = false
+    local convoyYieldTurn = nil
     if d.reverseTimer > 0 or d.pivotTimer > 0 then
         -- (reversing / pivoting K-turn set above)
+        d.sailTurn = 0.0
     elseif parked then
         -- Parked or waiting for a route: braked (throttle against the roll), not coasting - a coasting vehicle can roll
         -- out of the combat area.
+        d.sailTurn = 0.0
         local along = v.velocityX * fwdX + v.velocityZ * fwdZ
         move.forward, move.turn = along > 1 and -1.0 or along < -1 and 1.0 or 0.0, 0.0
         if move.forward ~= 0 then
@@ -2552,23 +3346,34 @@ local function drive(bot, deltaTime, alive)
         end
     elseif (sailing or outsideReturn or goalDistance > 8) and fwdLength > 1e-3 and aimDistance > 0.5 then
         local dirX, dirZ = gx / aimDistance, gz / aimDistance
-        -- A boat under way steers by its velocity only when moving FORWARD (not while drifting astern after leaving a ship!).
+        -- A boat under way blends hull heading with forward velocity course (pure velocity lags hull yaw by 15-30 deg
+        -- at planing speed and induces S-curve weaving, while blending keeps steady cross-drift correction).
         local hx, hz = fwdX, fwdZ
         local overGround = math.sqrt(v.velocityX ^ 2 + v.velocityZ ^ 2)
         local fwdSpeed = v.velocityX * fwdX + v.velocityZ * fwdZ
         if sailing and fwdSpeed > 3 and overGround > 3 then
-            hx, hz = v.velocityX / overGround, v.velocityZ / overGround
+            local vx, vz = v.velocityX / overGround, v.velocityZ / overGround
+            local w = DRIVE_OPT.SAIL_HULL_WEIGHT
+            local bx, bz = fwdX * w + vx * (1.0 - w), fwdZ * w + vz * (1.0 - w)
+            local bl = math.sqrt(bx * bx + bz * bz)
+            if bl > 1e-3 then
+                hx, hz = bx / bl, bz / bl
+            end
         end
         error = math.atan2(hx * dirZ - hz * dirX, hx * dirX + hz * dirZ)
 
         local smoothAvoid = d.smoothAvoid or 0.0
-        local minClear = PROBE_MAX_LEN
-        local centerClear = PROBE_MAX_LEN
+        local minClear = DRIVE_OPT.PROBE_MAX_LEN
+        local centerClear = DRIVE_OPT.PROBE_MAX_LEN
+        local leftClear = DRIVE_OPT.PROBE_MAX_LEN
+        local rightClear = DRIVE_OPT.PROBE_MAX_LEN
         local obsHit = false
         if not sailing then
-            local probeLen = math.clamp(PROBE_MIN_LEN + math.max(d.speed or 0, 0) * 0.45, PROBE_MIN_LEN, PROBE_MAX_LEN)
+            local probeLen = math.clamp(DRIVE_OPT.PROBE_MIN_LEN + math.max(d.speed or 0, 0) * 0.45, DRIVE_OPT.PROBE_MIN_LEN, DRIVE_OPT.PROBE_MAX_LEN)
             local pL, pM, pR, widePref = sampleBumperClearance(d, position, fwdX, fwdZ, heading, probeLen, fwdSlopeY)
             centerClear = pM
+            leftClear = pL
+            rightClear = pR
             minClear = math.min(pM, math.min(pL, pR))
             local vehBias, vehGap, blocker = nearbyVehicleAvoidance(v, fwdX, fwdZ, bot.player.teamId)
             vehBlocker = blocker
@@ -2663,9 +3468,39 @@ local function drive(bot, deltaTime, alive)
                 errScale = 0.45
             end
         end
-        local steerKp = sailing and 1.5 or STEER_KP
-        local pdTurn = error * steerKp * errScale + (not sailing and (d.smoothYawRate * STEER_KD) or 0.0) + activeAvoid
-        move.turn = math.clamp(pdTurn, -1, 1)
+        local steerKp
+        if sailing then
+            local speedFrac = math.clamp((overGround - DRIVE_OPT.SAIL_KP_SPEED_LOW) / DRIVE_OPT.SAIL_KP_SPEED_SPAN, 0.0, 1.0)
+            steerKp = DRIVE_OPT.SAIL_STEER_KP_LOW
+                + (DRIVE_OPT.SAIL_STEER_KP_HIGH - DRIVE_OPT.SAIL_STEER_KP_LOW) * speedFrac
+        else
+            steerKp = STEER_KP
+        end
+        local ctrlErr = error
+        if sailing and not d.exitPoint and not d.deckPath and math.abs(activeAvoid) <= DRIVE_OPT.SAIL_DEADBAND_AVOID then
+            if absErr < DRIVE_OPT.SAIL_DEADBAND then
+                ctrlErr = 0.0
+            elseif error > 0 then
+                ctrlErr = error - DRIVE_OPT.SAIL_DEADBAND
+            else
+                ctrlErr = error + DRIVE_OPT.SAIL_DEADBAND
+            end
+        end
+        local steerKd = sailing and DRIVE_OPT.SAIL_STEER_KD or STEER_KD
+        local pdTurn = ctrlErr * steerKp * errScale + d.smoothYawRate * steerKd + activeAvoid
+        local targetTurn = math.clamp(pdTurn, -1, 1)
+        if sailing and not d.exitPoint and not d.deckPath and absErr < DRIVE_OPT.SAIL_SLEW_MAX_ERR
+            and math.abs(activeAvoid) <= DRIVE_OPT.SAIL_SLEW_MAX_AVOID then
+            local prevTurn = d.sailTurn or 0.0
+            local maxStep = DRIVE_OPT.SAIL_TURN_RATE * deltaTime
+            targetTurn = prevTurn + math.clamp(targetTurn - prevTurn, -maxStep, maxStep)
+        end
+        d.sailTurn = sailing and targetTurn or 0.0
+        move.turn = targetTurn
+        -- Preserve tracked hill-climbing torque on open moderate climbs (differential braking cuts torque above 0.60 turn).
+        if not sailing and d.tracked and fwdSlopeY > 0.10 and absErr < 0.95 and minClear >= 4.0 and not vehBlocker then
+            move.turn = math.clamp(move.turn, -DRIVE_OPT.SLOPE_TURN_CAP, DRIVE_OPT.SLOPE_TURN_CAP)
+        end
         if sailing then
             d.sailError = error
         end
@@ -2676,7 +3511,7 @@ local function drive(bot, deltaTime, alive)
         if not sailing then
             if d.tracked and math.abs(error) > 1.30 then
                 local onSlope = math.abs(forward.y / math.max(fwdLength, 1e-3)) > 0.16
-                throttle = (onSlope and not (obsHit and centerClear < 2.2)) and SLOPE_PIVOT_MIN_THROTTLE or 0.0
+                throttle = (onSlope and not (obsHit and centerClear < 2.2)) and DRIVE_OPT.SLOPE_PIVOT_MIN_THROTTLE or 0.0
             elseif obsHit and (centerClear < 2.8 or minClear < 1.5) then
                 throttle = math.min(throttle, d.tracked and 0.24 or 0.34)
             elseif obsHit and (centerClear < 5.0 or minClear < 3.2) then
@@ -2712,34 +3547,206 @@ local function drive(bot, deltaTime, alive)
         if (d.speed or 0) > 13 and math.abs(error) > 0.22 then
             throttle = math.min(throttle, 0.32)
         end
-        -- Friendly convoy anti-tailgate & un-pin yield: keep >= 4.8 m bumper gap behind stopped/fighting friendly
-        -- armour so we NEVER pin its rear bumper, and back up gently if < 3.0 m behind a jammed/reversing friendly!
-        if not sailing and vehBlocker and vehBlocker.friendly then
-            if vehBlocker.yieldBack and sampleRearClearance(d, position, fwdX, fwdZ, backSlopeY) >= 1.5 then
-                throttle = -0.65
-                move.turn = -vehBlocker.turnAway * 0.75
-                d.convoyWaitTimer = (d.convoyWaitTimer or 0.0) + deltaTime
-                if d.convoyWaitTimer < 8.0 then
-                    d.progressTimer, d.progressMark = 0.0, position
+        -- Tire/track lateral-grip corner speed controller using stable overGround speed and signed fwdSpeed.
+        local absTurn = math.abs(move.turn)
+        if not sailing and fwdSpeed > 4.4 and overGround > 4.4 and absTurn > 0.25 and absErr > 0.12 then
+            local estYaw = d.tracked and (absTurn * 0.95)
+                or math.min(1.5, (overGround / 3.4) * math.tan(absTurn * 0.55))
+            local estLatAcc = overGround * estYaw
+            local gripLimit = d.tracked and DRIVE_OPT.CORNER_GRIP_TRACKED or DRIVE_OPT.CORNER_GRIP_WHEELED
+            if estLatAcc > gripLimit then
+                if estLatAcc > gripLimit * 1.15 then
+                    throttle = math.min(throttle, -0.35)
+                    if not obsHit and not vehBlocker and absErr < 0.85 then
+                        local turnCap = math.min(absTurn, math.max(DRIVE_OPT.CORNER_TURN_FLOOR, absTurn * (gripLimit / estLatAcc)))
+                        move.turn = move.turn >= 0 and turnCap or -turnCap
+                    end
+                else
+                    local excess = (estLatAcc / gripLimit - 1.0) / 0.15
+                    throttle = math.min(throttle, math.clamp(0.45 - excess * 0.40, 0.05, 0.45))
                 end
-                Stats.Add("driveConvoyYields")
-            elseif vehBlocker.gap < 4.8 and (vehBlocker.stationary or vehBlocker.headOn or vehBlocker.otherBacking) then
-                throttle = 0.0
-                d.convoyWaitTimer = (d.convoyWaitTimer or 0.0) + deltaTime
-                if d.convoyWaitTimer < 8.0 then
-                    d.progressTimer, d.progressMark = 0.0, position
+            end
+        end
+        -- Friendly convoy anti-tailgate, TTC closing-speed braking, hysteretic backoff, and hull-aware overtaking.
+        if not sailing then
+            local backingThisTick = false
+            if vehBlocker and vehBlocker.friendly then
+                if d.convoyWaitId ~= vehBlocker.id then
+                    local stagnantBlock = d.convoyWaitMark ~= nil
+                        and (vehBlocker.stationary or vehBlocker.headOn or vehBlocker.otherBacking)
+                        and flat(position, d.convoyWaitMark) < DRIVE_OPT.CONVOY_PROGRESS_DIST
+                    local swaps = (stagnantBlock and d.convoyWaitId ~= nil) and ((d.convoyWaitSwaps or 0) + 1) or 0
+                    d.convoyWaitId = vehBlocker.id
+                    d.convoyWaitSwaps = swaps
+                    if swaps < DRIVE_OPT.CONVOY_STAGNANT_SWAPS then
+                        d.convoyWaitTimer = 0.0
+                        d.convoyWaitMark = position
+                    end
+                    d.convoyEscalate = false
+                elseif not d.convoyWaitMark then
+                    d.convoyWaitMark = position
+                elseif (d.convoyBackTimer or 0.0) <= 0.0
+                    and flat(position, d.convoyWaitMark) >= DRIVE_OPT.CONVOY_PROGRESS_DIST
+                    and ((position.x - d.convoyWaitMark.x) * fwdX + (position.z - d.convoyWaitMark.z) * fwdZ) >= DRIVE_OPT.CONVOY_PROGRESS_DIST * 0.5 then
+                    d.convoyWaitTimer = 0.0
+                    d.convoyWaitSwaps = 0
+                    d.convoyWaitMark = position
+                    d.convoyEscalate = false
                 end
-            elseif vehBlocker.gap < 7.2 then
-                throttle = math.min(throttle, 0.38)
+            elseif (d.convoyBackTimer or 0.0) <= 0.0 then
                 d.convoyWaitTimer = 0.0
-            else
+                d.convoyWaitId = nil
+                d.convoyWaitSwaps = 0
+                d.convoyWaitMark = nil
+                d.convoyEscalate = false
+            end
+            local convoyBudgetLeft = (d.convoyWaitTimer or 0.0) < DRIVE_OPT.CONVOY_WAIT_MAX
+            if vehBlocker and vehBlocker.friendly and vehBlocker.yieldBack and convoyBudgetLeft
+                and (d.convoyBackTimer or 0.0) <= 0.0
+                and sampleRearClearance(d, position, fwdX, fwdZ, backSlopeY) >= 1.6 then
+                d.convoyBackTimer = DRIVE_OPT.CONVOY_BACK_DURATION
+                d.convoyBackTurn = vehBlocker.turnAway
+                d.convoyBackId = vehBlocker.id
+            end
+            if (d.convoyBackTimer or 0.0) > 0.0 then
+                d.convoyBackTimer -= deltaTime
+                local friendlyBlocked = vehBlocker ~= nil and vehBlocker.friendly
+                    and (vehBlocker.stationary or vehBlocker.headOn or vehBlocker.otherBacking or vehBlocker.yieldBack)
+                local sameStillAhead = friendlyBlocked
+                    and (d.convoyBackId == nil or vehBlocker.id == d.convoyBackId)
+                local stillBlocked = sameStillAhead
+                    and vehBlocker.gap < DRIVE_OPT.CONVOY_CLEAR_GAP
+                if (not stillBlocked) or sampleRearClearance(d, position, fwdX, fwdZ, backSlopeY) < 1.3 then
+                    d.convoyBackTimer = 0.0
+                    d.convoyBackId = nil
+                    d.convoyBackTurn = nil
+                    local stagnantSwap = friendlyBlocked and (d.convoyWaitSwaps or 0) > 0
+                        and d.convoyWaitMark ~= nil
+                        and flat(position, d.convoyWaitMark) < DRIVE_OPT.CONVOY_PROGRESS_DIST
+                    if not sameStillAhead and not stagnantSwap then
+                        d.convoyWaitTimer = 0.0
+                        d.convoyWaitId = nil
+                        d.convoyWaitSwaps = 0
+                        d.convoyWaitMark = nil
+                        d.convoyEscalate = false
+                    end
+                else
+                    backingThisTick = true
+                    convoyYieldBacking = true
+                    convoyYieldTurn = d.convoyBackTurn or (vehBlocker and vehBlocker.turnAway)
+                    throttle = -0.75
+                    move.turn = -(d.convoyBackTurn or 1.0) * 0.85
+                    d.convoyWaitTimer = (d.convoyWaitTimer or 0.0) + deltaTime
+                    if d.convoyWaitTimer < DRIVE_OPT.CONVOY_WAIT_MAX then
+                        d.progressTimer, d.progressMark = 0.0, position
+                    else
+                        d.convoyBackTimer = 0.0
+                        d.convoyBackId = nil
+                        d.convoyBackTurn = nil
+                        d.convoyEscalate = true
+                        d.convoyEscalateId = vehBlocker.id
+                        d.convoyEscalateMark = d.convoyWaitMark or position
+                        d.convoyWaitTimer = 0.0
+                        d.convoyWaitMark = position
+                        d.blockedWait = DRIVE_OPT.BLOCKED_WAIT_MAX
+                        d.progressTimer = progPeriod + 0.1
+                        d.progressMark = position
+                    end
+                    Stats.Add("driveConvoyYields")
+                end
+            end
+            if not backingThisTick and (d.convoyBackTimer or 0.0) <= 0.0 and vehBlocker then
+                if vehBlocker.friendly then
+                    if vehBlocker.stationary or vehBlocker.headOn or vehBlocker.otherBacking then
+                        -- Pick the clearer open lane around a stopped friendly, preferring the side away from its hull on ties.
+                        local awaySign = vehBlocker.turnAway or 1.0
+                        local awayClear = awaySign > 0 and leftClear or rightClear
+                        local openSide = math.max(leftClear, rightClear)
+                        local passSign = nil
+                        if not vehBlocker.headOn and vehBlocker.gap >= DRIVE_OPT.CONVOY_OVERTAKE_GAP
+                            and openSide >= DRIVE_OPT.CONVOY_OVERTAKE_SIDE then
+                            if awayClear >= DRIVE_OPT.CONVOY_OVERTAKE_SIDE and awayClear >= openSide - 1.5 then
+                                passSign = awaySign
+                            else
+                                passSign = leftClear >= rightClear and 1.0 or -1.0
+                            end
+                        end
+                        if passSign and throttle > 0 and (d.convoyWaitTimer or 0.0) < DRIVE_OPT.CONVOY_WAIT_MAX then
+                            move.turn = math.clamp(passSign * 0.92, -1, 1)
+                            throttle = math.min(throttle, 0.48)
+                            d.convoyWaitTimer = (d.convoyWaitTimer or 0.0) + deltaTime
+                            Stats.Add("driveConvoyOvertakes")
+                        elseif vehBlocker.gap < vehBlocker.safeGap then
+                            if fwdSpeed > 0.8 then
+                                throttle = -math.clamp(0.35 + vehBlocker.closingSpd * 0.18, 0.35, 1.0)
+                            else
+                                throttle = 0.0
+                            end
+                            d.convoyWaitTimer = (d.convoyWaitTimer or 0.0) + deltaTime
+                            if d.convoyWaitTimer < DRIVE_OPT.CONVOY_WAIT_MAX then
+                                d.progressTimer, d.progressMark = 0.0, position
+                            else
+                                d.convoyEscalate = true
+                                d.convoyEscalateId = vehBlocker.id
+                                d.convoyEscalateMark = d.convoyWaitMark or position
+                                d.convoyWaitTimer = 0.0
+                                d.convoyWaitMark = position
+                                d.blockedWait = DRIVE_OPT.BLOCKED_WAIT_MAX
+                                d.progressTimer = progPeriod + 0.1
+                                d.progressMark = position
+                            end
+                        elseif vehBlocker.gap > DRIVE_OPT.CONVOY_CLEAR_GAP + 2.5 then
+                            d.convoyWaitTimer = 0.0
+                            d.convoyWaitSwaps = 0
+                            d.convoyWaitMark = position
+                        end
+                    elseif vehBlocker.gap < vehBlocker.safeGap then
+                        if vehBlocker.closingSpd > 0.8 and (vehBlocker.gap < 4.5 or fwdSpeed > 2.5) then
+                            throttle = -math.clamp(vehBlocker.closingSpd * 0.16, 0.25, 0.85)
+                        else
+                            throttle = math.min(throttle, math.clamp((vehBlocker.gap - 4.0) / 5.5, 0.0, 0.55))
+                        end
+                        d.convoyWaitTimer = 0.0
+                        d.convoyWaitSwaps = 0
+                        d.convoyWaitMark = position
+                    else
+                        d.convoyWaitTimer = 0.0
+                        d.convoyWaitSwaps = 0
+                        d.convoyWaitMark = position
+                    end
+                else
+                    d.convoyWaitTimer = 0.0
+                    d.convoyWaitId = nil
+                    d.convoyWaitSwaps = 0
+                    d.convoyWaitMark = nil
+                    d.convoyEscalate = false
+                    if vehBlocker.gap < 3.6 and fwdSpeed > 1.2 then
+                        throttle = -math.clamp(0.35 + vehBlocker.closingSpd * 0.18, 0.35, 0.90)
+                        move.turn = math.clamp(move.turn + vehBlocker.turnAway * 0.75, -1, 1)
+                    end
+                end
+            elseif not backingThisTick and not vehBlocker and (d.convoyBackTimer or 0.0) <= 0.0 then
                 d.convoyWaitTimer = 0.0
+                d.convoyWaitId = nil
+                d.convoyWaitSwaps = 0
+                d.convoyWaitMark = nil
+                d.convoyEscalate = false
             end
         else
             d.convoyWaitTimer = 0.0
+            d.convoyWaitId = nil
+            d.convoyWaitSwaps = 0
+            d.convoyWaitMark = nil
+            d.convoyBackTimer = 0.0
+            d.convoyBackId = nil
+            d.convoyBackTurn = nil
+            d.convoyEscalate = false
         end
         move.forward = throttle
+    else
+        d.sailTurn = 0.0
     end
+    d.lastThrottle = move.forward or 0.0
     -- (Diagnostics: whether the hull's nose actually swings toward the requested direction, forward and in reverse.)
     local intent = move.turn
     applySteering(bot, d, v, deltaTime)
@@ -2760,9 +3767,10 @@ local function drive(bot, deltaTime, alive)
         end
     end
     d.lastIntent, d.lastHeading = intent, nowHeading
-    local yieldBacking = d.reverseTimer <= 0 and (move.forward or 0) < -0.25 and vehBlocker ~= nil and vehBlocker.yieldBack
+    local yieldBacking = d.reverseTimer <= 0 and convoyYieldBacking
     d.lastMode = (d.reverseTimer > 0 or yieldBacking) and "reverse" or d.pivotTimer > 0 and "pivot" or "forward"
-    d.lastReverseGoal = d.reverseTimer > 0 and d.reverseTurn or (yieldBacking and vehBlocker.turnAway) or nil
+    d.lastReverseGoal = d.reverseTimer > 0 and d.reverseTurn
+        or (yieldBacking and convoyYieldTurn) or nil
 
     -- Progress for the stuck exit: route used up, 3 m closer to the goal than ever, within 15 m of it, 2+ waypoints and
     -- 6 m since the last mark, or (a crew) 6 m driven. A new goal resets the best; fighting from a stop doesn't count.
@@ -2777,7 +3785,8 @@ local function drive(bot, deltaTime, alive)
             d.stuckTimer = 0.0
         end
     end
-    local routeDone = d.path ~= nil and d.waypoint > #d.path and (#d.path > 0 or d.areaCut == true)
+    local routeDone = (d.path ~= nil and d.waypoint > #d.path and (#d.path > 0 or d.areaCut == true))
+        or (d.holdingClosest == true and not outsideBounds)
     -- Require actual hull displacement (> 2.5 m) before crediting `closer` (prevents an approaching enemy tank from
     -- endlessly resetting `d.holds = 0` on a physically wedged tank in a trench!).
     local closer = movedFromMark > 2.5 and (goalDistance < d.bestGoal - 3 or goalDistance < 15)
@@ -2815,6 +3824,9 @@ local function drive(bot, deltaTime, alive)
         if d.crew and not sailing and d.holds < 2 then
             d.holds += 1
             d.holdTimer, d.stuckTimer, d.reverseCount, d.reverseTimer, d.pivotTimer, d.progressTimer = 20.0, 0.0, 0, 0.0, 0.0, 0.0
+            d.convoyBackTimer, d.convoyBackId, d.convoyBackTurn = 0.0, nil, nil
+            d.convoyWaitTimer, d.convoyWaitId, d.convoyWaitSwaps, d.convoyWaitMark = 0.0, nil, 0, nil
+            d.convoyEscalate, d.convoyEscalateId, d.convoyEscalateMark = false, nil, nil
             move.forward, move.turn = 0, 0
             Stats.Add("crewHolds")
             Log.Limited("crew hold", string.format("%s's %s stuck at [%.1f, %.1f] - holding 20 s (%d/2)", bot.name, d.typeName,
@@ -2823,39 +3835,56 @@ local function drive(bot, deltaTime, alive)
         end
         -- The spot is a trap (VehicleTraps: kept per map, blocked for later routes). The first time: one more go round it
         -- - backed out, the trap blocked, a new route - before the crew gets out.
-        local deckSurf = d.amphibious and not d.sailed and not d.forceSail and d.startPosition
-            and flat(position, d.startPosition) < 60 and Water.Surface(position) or nil
-        local onShipDeck = deckSurf ~= nil and position.y - deckSurf < 8
+        local onShipDeck, deckSurf = isOnShipDeckArea(d, position)
         if not sailing and not onShipDeck then -- (spots on water or HQ ship decks are not land route traps)
             VehicleTraps.Note(position, d.typeName)
         end
         if not d.lastTry then
             d.lastTry = true
             d.stuckTimer, d.reverseCount, d.progressTimer, d.repathTimer = 0.0, 0, 0.0, 0.0
+            d.convoyBackTimer, d.convoyBackId, d.convoyBackTurn = 0.0, nil, nil
+            d.convoyWaitTimer, d.convoyWaitId, d.convoyWaitSwaps, d.convoyWaitMark = 0.0, nil, 0, nil
+            d.convoyEscalate, d.convoyEscalateId, d.convoyEscalateMark = false, nil, nil
             d.path = nil
             Stats.Add("driveLastTries")
             Log.Limited("drive last try", string.format("%s's %s stuck at [%.1f, %.1f] - a new route round it before getting out", bot.name,
                 d.typeName, position.x, position.z))
             return
         end
-        -- Never abandon an amphibious tank in the water: switch back to direct water sailing onto dry beach!
-        if d.amphibious and not sailing and inWaterHull(position, 0.6) then
-            d.ashore, d.sailed, d.forceSail, d.surfReswim, d.landing = false, true, false, true, nil
-            d.sailFrom, d.sailStart = position, Clock.now
-            d.pathFailures, d.routeStuck, d.stuckTimer, d.reverseCount, d.path, d.lastTry, d.holds = 0, false, 0.0, 0, nil, false, 0
-            Stats.Add("amphibiansWaterBailSaved")
-            Log.Limited("boat course", string.format("%s's %s stuck in water at [%.1f, %.1f, %.1f] - sailing ashore instead of bailing",
-                bot.name, d.typeName, position.x, position.y, position.z))
-            return
+        -- Never abandon an amphibious tank in deep surf on the first attempts: switch back to water sailing onto dry beach.
+        if d.amphibious and not sailing and inWaterHull(position, 0.7) and canSurfReswimRetry(d, position) then
+            local bailSurf = Water.Surface(position)
+            local bailDepth = bailSurf and Water.Depth(position.x, bailSurf, position.z) or 0.0
+            local bailTeam = bot.player and bot.player.teamId
+            local bailDry = ((not bailSurf or bailDepth < 0.7) and (Water.OnLand(position) and true or false)
+                or nearDryMesh(position, bailSurf, DRIVE_OPT.BOAT_HULL_SNAP_MAX, bailTeam)) and true or false
+            if not isDryOnMesh(position, bailSurf, bailDepth, bailDry) then
+                d.surfReswimTries = (d.surfReswimTries or 0) + 1
+                d.surfReswimOrigin = d.surfReswimOrigin or position
+                d.ashore, d.sailed, d.forceSail, d.surfReswim = false, true, false, true
+                d.exitAstern, d.exitPoint, d.exitDrop = false, nil, false
+                clearLandingState(d)
+                d.sailFrom, d.sailStart = position, Clock.now
+                d.pathFailures, d.routeStuck, d.stuckTimer, d.reverseCount, d.path, d.lastTry, d.holds = 0, false, 0.0, 0, nil, false, 0
+                Stats.Add("amphibiansWaterBailSaved")
+                Log.Limited("boat course", string.format("%s's %s stuck in water at [%.1f, %.1f, %.1f] - sailing ashore instead of bailing",
+                    bot.name, d.typeName, position.x, position.y, position.z))
+                return
+            end
         end
         -- An amphibian still on its ship's deck (within 8 m over the water): off the deck's edge instead of bailing (a
-        -- "ready" route there can run into the rail).
+        -- "ready" route there can run into the rail). During DECK_FAIL_COOLDOWN after a blocked ramp, wait for cooldown.
         if onShipDeck then
-            d.forceSail, d.ashore, d.surfReswim, d.inTime = true, false, false, BOARD_WAIT
-            d.pathFailures, d.routeStuck, d.stuckTimer, d.reverseCount, d.path, d.lastTry = 0, false, 0.0, 0, nil, false
-            Stats.Add("amphibiansOffDeckWhenStuck")
-            Log.Limited("boat course", string.format("%s's %s stuck on a deck at [%.1f, %.1f, %.1f] (%.1f m over the water) - sailing off its edge",
-                bot.name, d.typeName, position.x, position.y, position.z, position.y - deckSurf))
+            if canDeckSail(d, position) then
+                d.forceSail, d.ashore, d.surfReswim, d.inTime = true, false, false, BOARD_WAIT
+                clearLandingState(d)
+                d.pathFailures, d.routeStuck, d.stuckTimer, d.reverseCount, d.path, d.lastTry = 0, false, 0.0, 0, nil, false
+                Stats.Add("amphibiansOffDeckWhenStuck")
+                Log.Limited("boat course", string.format("%s's %s stuck on a deck at [%.1f, %.1f, %.1f] (%.1f m over the water) - sailing off its edge",
+                    bot.name, d.typeName, position.x, position.y, position.z, position.y - deckSurf))
+            else
+                d.stuckTimer, d.reverseCount, d.progressTimer, d.lastTry = 0.0, 0, 0.0, false
+            end
             return
         end
         Stats.Add("driveBailed")
@@ -2951,12 +3980,17 @@ local function ride(bot, deltaTime, alive)
         Log.Limited("boat rider out", string.format("%s: out of seat %d of the %s after %.1f s (inVehicle %s, the seat holds %s)", bot.name,
             d.seat, d.typeName, d.inTime, tostring(bot.player.inVehicle), tostring(v ~= nil and valid and d.vehicle:GetPlayerInEntry(d.seat) ~= nil)))
     end
+    local boatLanded = unloads[d.vehicleId] ~= nil
+    local boatDeckBound = deckBound[d.vehicleId] ~= nil
     local why = (not v or not valid) and "the vehicle is gone"
         or not aboard and d.inTime > 1.5 and "not in the vehicle any more"
-        or unloads[d.vehicleId] and "the boat landed"
-    if unloads[d.vehicleId] then
-        bot.avoidVehicleId = d.vehicleId -- (not back into the beached boat)
-        bot.boatLandedAt = Clock.now
+        or boatLanded and "the boat landed"
+        or boatDeckBound and "the amphibian is deck-bound"
+    if boatLanded or boatDeckBound then
+        bot.avoidVehicleId = d.vehicleId -- (not back into the beached boat or deck-bound amphibian)
+        if boatLanded then
+            bot.boatLandedAt = Clock.now
+        end
     end
     -- The driver's seat empty for 2 s: take the wheel - unless the driver just left it stuck (the last 60 s) or the seat
     -- is refused; then out too.
@@ -3063,6 +4097,7 @@ local function swim(bot, transform, deltaTime)
 end
 
 local HUNT_RANGE = 300.0
+local HUNT_KEEP_HYSTERESIS = 15.0 -- m distance advantage kept by the current eligible hunt target to avoid repath thrash
 
 -- The nearest crewed enemy armour within HUNT_RANGE of the crew's vehicle: { position, id, type, d } or nil.
 local function nearestEnemyArmour(bot, d)
@@ -3072,14 +4107,18 @@ local function nearestEnemyArmour(bot, d)
     end
     local team = bot.player.teamId
     local landOnly = not d.amphibious
-    local best, bestD = nil, HUNT_RANGE
+    local curId = d.huntId
+    local best, bestD, bestRank = nil, HUNT_RANGE, math.huge
     for _, v in ipairs(Vehicles.List()) do
-        if v.id ~= own.id and v.armour and v.crewTeam ~= 0 and v.crewTeam ~= team then
+        if v.id ~= own.id and v.armour and (v.crewTeam == 1 or v.crewTeam == 2) and v.crewTeam ~= team then
             -- (Distance first: this runs every tick for each armour crew without a target.)
             local dist = flat(own.position, v.position)
-            if dist < bestD and not Bounds.IsOutside(v.position, team)
-                and not (landOnly and (Water.IsDeep(v.position) or inWaterHull(v.position, 0.8))) then
-                best, bestD = v, dist
+            if dist < HUNT_RANGE then
+                local rank = curId == v.id and (dist - HUNT_KEEP_HYSTERESIS) or dist
+                if rank < bestRank and not Bounds.IsOutside(v.position, team)
+                    and not (landOnly and (Water.IsDeep(v.position) or inWaterHull(v.position, 0.8))) then
+                    best, bestD, bestRank = v, dist, rank
+                end
             end
         end
     end

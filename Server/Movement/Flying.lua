@@ -668,7 +668,22 @@ local function mapMiddle()
     return n > 0 and vector.create(sx / n, 0, sz / n) or nil
 end
 
-local function endFlight(bot, f)
+local function endFlight(bot, f, armFall, keepFlight)
+    if armFall and not (bot.player and bot.player.inVehicle) then
+        local fall = bot.fall
+        if not fall then
+            fall = { prevY = nil, time = 0.0, press = 0.0, retry = 0.0, tried = false }
+            bot.fall = fall
+        else
+            fall.prevY = nil
+        end
+        fall.airborneExit = true
+        fall.contactTime = 0.0
+        fall.groundedTime = 0.0
+    end
+    if keepFlight then
+        return
+    end
     if f then
         f.target, f.targetAir, f.targetGround = nil, nil, nil
         f.press, f.prevAlong = nil, nil
@@ -818,7 +833,7 @@ function Flying.Forget(bot)
         Log.Limited("plane lost damage", string.format("%s's %s damage in its last 15 s: %s", bot.name, f.short,
             #hits > 0 and table.concat(hits, ", ") or "none"))
     end
-    endFlight(bot, f)
+    endFlight(bot, f, false)
 end
 
 -- (Run targets are ATTACK_MIN..ATTACK_RANGE m off and within ATTACK_CONE of the nose, kept for the whole run:
@@ -1212,7 +1227,7 @@ end
 
 -- Zero-allocation 1.5 s kinematic rollout scorer for candidate 3D maneuver directions.
 -- Scores WEZ alignment, antenna train angle, tail aspect, enemy-WEZ threat, specific energy, and terrain deck.
-local function scoreBfmRollout(px, py, pz, fx, fy, fz, spd, bpx, bpy, bpz, bvx, bvy, bvz, bax, bay, baz, bfx, bfy, bfz, mx, my, mz, wantSpd, floorY)
+local function scoreBfmRollout(px, py, pz, fx, fy, fz, spd, bpx, bpy, bpz, bvx, bvy, bvz, bax, bay, baz, mx, my, mz, wantSpd, floorY)
     local sx, sy, sz = px, py, pz
     local sfx, sfy, sfz = fx, fy, fz
     local sv = math.max(spd, 52.0)
@@ -1284,12 +1299,12 @@ local function scoreBfmRollout(px, py, pz, fx, fy, fz, spd, bpx, bpy, bpz, bvx, 
 end
 
 -- Zero-allocation candidate evaluator helper for computeAirBfm (no per-tick closure).
-local function tryBfmCandidate(px, py, pz, fx, fy, fz, spd, bpx, bpy, bpz, bvx, bvy, bvz, bax, bay, baz, bfx, bfy, bfz,
+local function tryBfmCandidate(px, py, pz, fx, fy, fz, spd, bpx, bpy, bpz, bvx, bvy, bvz, bax, bay, baz,
     cx, cy, cz, cSpd, cMode, prevMode, floorY, bestScore, bestX, bestY, bestZ, bestSpd, bestMode)
     local cl = math.max(math.sqrt(cx * cx + cy * cy + cz * cz), 1e-4)
     local nx, ny, nz = cx / cl, cy / cl, cz / cl
     local sc = scoreBfmRollout(px, py, pz, fx, fy, fz, spd,
-        bpx, bpy, bpz, bvx, bvy, bvz, bax, bay, baz, bfx, bfy, bfz,
+        bpx, bpy, bpz, bvx, bvy, bvz, bax, bay, baz,
         nx, ny, nz, cSpd, floorY)
     if cMode == prevMode then
         sc += 0.22
@@ -1403,7 +1418,7 @@ local function computeAirBfm(bot, f, t, p, agl, middle, away, target, deltaTime)
             -- 1. Direct Lead-Pursuit (WEZ gun track with dynamic Boyd E-M pursuit/WEP speed)
             bestScore, desX, desY, desZ, wantSpd, mode = tryBfmCandidate(
                 p.x, p.y, p.z, fwd.x, fwd.y, fwd.z, f.speed,
-                tp.x, tp.y, tp.z, tv.x, tv.y, tv.z, ta.x, ta.y, ta.z, ef.x, ef.y, ef.z,
+                tp.x, tp.y, tp.z, tv.x, tv.y, tv.z, ta.x, ta.y, ta.z,
                 aimX, aimY, aimZ, pursuitSpd, "pursuit", prevMode, floorY,
                 bestScore, desX, desY, desZ, wantSpd, mode)
 
@@ -1411,7 +1426,7 @@ local function computeAirBfm(bot, f, t, p, agl, middle, away, target, deltaTime)
             if aspect < 1.55 and gap < 260.0 and closing > 10.0 then
                 bestScore, desX, desY, desZ, wantSpd, mode = tryBfmCandidate(
                     p.x, p.y, p.z, fwd.x, fwd.y, fwd.z, f.speed,
-                    tp.x, tp.y, tp.z, tv.x, tv.y, tv.z, ta.x, ta.y, ta.z, ef.x, ef.y, ef.z,
+                    tp.x, tp.y, tp.z, tv.x, tv.y, tv.z, ta.x, ta.y, ta.z,
                     lx - ef.x * 0.30, ly - ef.y * 0.30 + 0.50, lz - ef.z * 0.30, BFM_CORNER_SPEED - 9.0, "yoyo", prevMode, floorY,
                     bestScore, desX, desY, desZ, wantSpd, mode)
             end
@@ -1420,7 +1435,7 @@ local function computeAirBfm(bot, f, t, p, agl, middle, away, target, deltaTime)
             if agl > 240.0 and (f.speed < BFM_CORNER_SPEED - 6.0 or (gap > 260.0 and ry < -35.0)) then
                 bestScore, desX, desY, desZ, wantSpd, mode = tryBfmCandidate(
                     p.x, p.y, p.z, fwd.x, fwd.y, fwd.z, f.speed,
-                    tp.x, tp.y, tp.z, tv.x, tv.y, tv.z, ta.x, ta.y, ta.z, ef.x, ef.y, ef.z,
+                    tp.x, tp.y, tp.z, tv.x, tv.y, tv.z, ta.x, ta.y, ta.z,
                     aimX, aimY - 0.22, aimZ, BFM_CORNER_SPEED + 6.0, "yoyo", prevMode, floorY,
                     bestScore, desX, desY, desZ, wantSpd, mode)
             end
@@ -1430,7 +1445,7 @@ local function computeAirBfm(bot, f, t, p, agl, middle, away, target, deltaTime)
                 local climbY = math.min(aimY + 0.18, 0.28)
                 bestScore, desX, desY, desZ, wantSpd, mode = tryBfmCandidate(
                     p.x, p.y, p.z, fwd.x, fwd.y, fwd.z, f.speed,
-                    tp.x, tp.y, tp.z, tv.x, tv.y, tv.z, ta.x, ta.y, ta.z, ef.x, ef.y, ef.z,
+                    tp.x, tp.y, tp.z, tv.x, tv.y, tv.z, ta.x, ta.y, ta.z,
                     aimX, climbY, aimZ, 102.0, "pursuit", prevMode, floorY,
                     bestScore, desX, desY, desZ, wantSpd, mode)
             end
@@ -1453,12 +1468,12 @@ local function computeAirBfm(bot, f, t, p, agl, middle, away, target, deltaTime)
                 local jinkY = baseClimb + (agl > 180.0 and (highBoomThreat and 0.14 or 0.28) * math.sin(f.bfmJinkPhase) or 0.10)
                 bestScore, desX, desY, desZ, wantSpd, mode = tryBfmCandidate(
                     p.x, p.y, p.z, fwd.x, fwd.y, fwd.z, f.speed,
-                    tp.x, tp.y, tp.z, tv.x, tv.y, tv.z, ta.x, ta.y, ta.z, ef.x, ef.y, ef.z,
+                    tp.x, tp.y, tp.z, tv.x, tv.y, tv.z, ta.x, ta.y, ta.z,
                     sx * (0.88 * turnSign) + lx * 0.26, jinkY, sz * (0.88 * turnSign) + lz * 0.26, BFM_CORNER_SPEED, "defend", prevMode, floorY,
                     bestScore, desX, desY, desZ, wantSpd, mode)
                 bestScore, desX, desY, desZ, wantSpd, mode = tryBfmCandidate(
                     p.x, p.y, p.z, fwd.x, fwd.y, fwd.z, f.speed,
-                    tp.x, tp.y, tp.z, tv.x, tv.y, tv.z, ta.x, ta.y, ta.z, ef.x, ef.y, ef.z,
+                    tp.x, tp.y, tp.z, tv.x, tv.y, tv.z, ta.x, ta.y, ta.z,
                     sx * (-0.88 * turnSign) + lx * 0.26, jinkY, sz * (-0.88 * turnSign) + lz * 0.26, BFM_CORNER_SPEED, "defend", prevMode, floorY,
                     bestScore, desX, desY, desZ, wantSpd, mode)
             end
@@ -1469,7 +1484,7 @@ local function computeAirBfm(bot, f, t, p, agl, middle, away, target, deltaTime)
                 local scSign = math.sin(f.bfmScissPhase) >= 0 and 1.0 or -1.0
                 bestScore, desX, desY, desZ, wantSpd, mode = tryBfmCandidate(
                     p.x, p.y, p.z, fwd.x, fwd.y, fwd.z, f.speed,
-                    tp.x, tp.y, tp.z, tv.x, tv.y, tv.z, ta.x, ta.y, ta.z, ef.x, ef.y, ef.z,
+                    tp.x, tp.y, tp.z, tv.x, tv.y, tv.z, ta.x, ta.y, ta.z,
                     sx * (0.88 * scSign) + lx * 0.26, 0.28 * math.cos(f.bfmScissPhase), sz * (0.88 * scSign) + lz * 0.26, BFM_CORNER_SPEED - 14.0, "scissors", prevMode, floorY,
                     bestScore, desX, desY, desZ, wantSpd, mode)
             end
@@ -1650,7 +1665,7 @@ function Flying.Update(bot, deltaTime)
         end
         Log.Limited("plane end", string.format("%s: the %s flight is over after %.0f s in phase %s (%s)", bot.name, f.short,
             Clock.now - f.start, f.phase, f.vehicle.isValid and "out of it" or "the plane is gone"))
-        endFlight(bot, f)
+        endFlight(bot, f, true)
         return false
     end
     local t = f.vehicle.transform
@@ -1714,7 +1729,10 @@ function Flying.Update(bot, deltaTime)
         if Clock.now - f.phaseStart > 45 then
             Stats.Add("planeTakeoffsFailed")
             Log.Limited("plane takeoff", string.format("%s's %s still on the ground after 45 s (%.0f m up, %.0f m/s) - out", bot.name, f.short, agl, f.speed))
-            bot.player:ExitVehicle(true)
+            local left = bot.player:ExitVehicle(true)
+            if left or not bot.player.inVehicle then
+                endFlight(bot, f, true, true)
+            end
         end
         return true
     end
@@ -2210,7 +2228,10 @@ function Flying.Update(bot, deltaTime)
             Stats.Add("planeBailOuts")
             Log.Limited("plane bail out", string.format("%s's %s at %.0f m/s, ground %.0f m ahead, %.0f m over the ground - bailing out",
                 bot.name, f.short, f.speed, aheadDist, agl))
-            bot.player:ExitVehicle(true)
+            local left = bot.player:ExitVehicle(true)
+            if left or not bot.player.inVehicle then
+                endFlight(bot, f, true, true)
+            end
             return true
         end
         -- (~5 m/s under 70 m/s, where the pull-up is the gentle 0.15.)
@@ -2545,7 +2566,10 @@ function Flying.Update(bot, deltaTime)
         if Clock.now - f.stallStart > 5 then
             Stats.Add("planeStalls")
             Log.Limited("plane stall", string.format("%s's %s stopped at [%.0f, %.0f, %.0f] for 5 s - out", bot.name, f.short, p.x, p.y, p.z))
-            bot.player:ExitVehicle(true)
+            local left = bot.player:ExitVehicle(true)
+            if left or not bot.player.inVehicle then
+                endFlight(bot, f, true, true)
+            end
         end
     else
         f.stallStart = nil

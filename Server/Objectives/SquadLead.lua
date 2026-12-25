@@ -9,20 +9,44 @@ local Points = require('Points')
 local SquadLead = {}
 
 local LEADER_FLAG_RANGE = 50.0
+local IMPLICIT_EXIT_MARGIN = 6.0 -- m beyond LEADER_FLAG_RANGE before dropping an active implicit flag immediately
+local IMPLICIT_EXIT_HOLD = 1.5 -- s leader must stay in [LEADER_FLAG_RANGE, +IMPLICIT_EXIT_MARGIN) before switching to escort
+local IMPLICIT_SWITCH_MARGIN = 10.0 -- m closer a new flag must be to switch implicit leader-follow immediately
+local IMPLICIT_SWITCH_HOLD = 1.5 -- s a closer flag must stay nearest before switching implicit leader-follow
 local ESCORT_RADIUS = { 6.0, 14.0 }
 local ESCORT_LEASH = 20.0  -- the spot is picked again when the leader is this far from it
 local CACHE_TIME = 1.0
 local ORDER_FLAG_RANGE = 30.0 -- m from the ordered entity to the flag it is taken for
+local ESCORT_NAV_OWNER = "squadLeadEscort"
 
 local function flat(a, b)
     return math.sqrt((a.x - b.x) ^ 2 + (a.z - b.z) ^ 2)
 end
 
 local orders = {} -- "team:squad" -> { point = capturePoint, issuer = humanSquadLeader }
+local implicitFlags = {} -- team*1024+squad -> { key, secured, leader, candidateKey, candidateSince, exitSince }
+local squadLeaders = {} -- team*1024+squad -> { at, leader }
 
 -- A level: the old level's orders go.
 function SquadLead.Reset()
     orders = {}
+    implicitFlags = {}
+    squadLeaders = {}
+end
+
+local function clearImplicitFlag(teamId, squadId)
+    if not teamId or not squadId or squadId == 0 then
+        return
+    end
+    local state = implicitFlags[teamId * 1024 + squadId]
+    if state then
+        state.key = nil
+        state.secured = false
+        state.leader = nil
+        state.candidateKey = nil
+        state.candidateSince = 0.0
+        state.exitSince = nil
+    end
 end
 
 -- The live capturable non-base flag ordered by a still-valid human squad leader of (teamId, squadId), plus the issuer.
@@ -69,30 +93,38 @@ function SquadLead.OnSquadOrder(player, x, y, z)
         player.squadId, best and ("flag " .. best.name) or string.format("not a flag, at [%.0f, %.0f]", x, z)))
 end
 
--- The bot's squad's human leader with a living soldier on foot, or nil (cached CACHE_TIME s per bot, team and squad).
+-- The bot's squad's human leader with a living soldier on foot, or nil (cached CACHE_TIME s per team and squad).
 local function leaderOf(bot)
-    local s = bot.squadLead
-    if not s then
-        s = { at = -1e9, leader = nil, teamId = 0, squadId = 0 }
-        bot.squadLead = s
-    end
     local me = bot.player
-    if Clock.now - s.at >= CACHE_TIME or s.teamId ~= me.teamId or s.squadId ~= me.squadId then
-        s.at = Clock.now
-        s.teamId = me.teamId
-        s.squadId = me.squadId
-        s.leader = nil
-        if me.squadId ~= 0 then
-            for _, mate in ipairs(PlayerManager:GetPlayersBySquad(me.teamId, me.squadId)) do
-                if mate ~= me and mate.onlineId ~= 0 and mate.isSquadLeader then
-                    s.leader = mate
-                end
+    local squadId = me.squadId
+    if not squadId or squadId == 0 then
+        return nil
+    end
+    local teamId = me.teamId
+    local squadKey = teamId * 1024 + squadId
+    local entry = squadLeaders[squadKey]
+    local leader = entry and entry.leader or nil
+    local leaderInvalid = leader ~= nil and (not leader.isValid or leader.teamId ~= teamId
+        or leader.squadId ~= squadId or not leader.isSquadLeader)
+    if not entry or leaderInvalid or Clock.now - entry.at >= CACHE_TIME or Clock.now < entry.at then
+        if not entry then
+            entry = { at = Clock.now, leader = nil }
+            squadLeaders[squadKey] = entry
+        else
+            entry.at = Clock.now
+            entry.leader = nil
+        end
+        for _, mate in ipairs(PlayerManager:GetPlayersBySquad(teamId, squadId)) do
+            if mate ~= me and mate.onlineId ~= 0 and mate.isSquadLeader then
+                entry.leader = mate
+                break
             end
         end
+        leader = entry.leader
     end
-    local leader = s.leader
-    if not leader or not leader.isValid or leader.teamId ~= me.teamId or leader.squadId ~= me.squadId or not leader.isSquadLeader then
-        s.leader = nil
+    if not leader or leader == me or not leader.isValid or leader.teamId ~= teamId
+        or leader.squadId ~= squadId or not leader.isSquadLeader then
+        entry.leader = nil
         return nil
     end
     if leader.inVehicle then
@@ -144,11 +176,14 @@ end
 -- Before the flag choice: the leader's flag becomes the bot's pick. Returns the escort spot, or nil.
 function SquadLead.Think(bot)
     local o = bot.objective
+    local teamId = bot.player.teamId
+    local squadId = bot.player.squadId
     -- The leader's order first (validates issuer and persists while the leader is dead or in a vehicle).
-    local ordered, issuer = activeOrder(bot.player.teamId, bot.player.squadId)
+    local ordered, issuer = activeOrder(teamId, squadId)
     if ordered then
+        clearImplicitFlag(teamId, squadId)
         o.directorKey = ordered.key
-        local held = Points.Secured(ordered, bot.player.teamId)
+        local held = Points.Secured(ordered, teamId)
         o.directorRole = held and 2 or 1
         o.defenderRole = held
         o.escort = nil
@@ -165,23 +200,78 @@ function SquadLead.Think(bot)
     end
     local leader = leaderOf(bot)
     if not leader then
+        clearImplicitFlag(teamId, squadId)
         o.escort = nil
         clearSquadLeadFlag(o)
         return nil
     end
+    local squadKey = teamId * 1024 + squadId
+    local state = implicitFlags[squadKey]
+    local incKey = (state and state.leader == leader) and state.key or nil
     local at = leader.soldier.worldTransform.trans
     local best, bestDistance = nil, LEADER_FLAG_RANGE
+    local incumbent, incumbentDistance = nil, LEADER_FLAG_RANGE + IMPLICIT_EXIT_MARGIN
     for _, p in ipairs(Points.List()) do
         if Points.IsCapturable(p) and not Points.IsBase(p) then
             local d = flat(p.position, at)
             if d < bestDistance then
                 best, bestDistance = p, d
             end
+            if incKey ~= nil and p.key == incKey and d < incumbentDistance then
+                incumbent, incumbentDistance = p, d
+            end
+        end
+    end
+    -- Brief hysteresis when the leader steps just past LEADER_FLAG_RANGE (e.g. 49.8 <-> 50.2 m) so followers do not
+    -- repeatedly cancel in-flight paths between the implicit flag and escort. Clear exits (>= +IMPLICIT_EXIT_MARGIN)
+    -- or sustained departure (>= IMPLICIT_EXIT_HOLD) still drop to escort cleanly.
+    local holdingExit = false
+    if not best and incumbent ~= nil then
+        local incSecured = Points.Secured(incumbent, teamId)
+        local incInvalidated = incSecured and not state.secured
+        if not incInvalidated then
+            if state.exitSince == nil or Clock.now < state.exitSince then
+                state.exitSince = Clock.now
+            end
+            if (Clock.now - state.exitSince) < IMPLICIT_EXIT_HOLD then
+                best = incumbent
+                holdingExit = true
+            end
         end
     end
     if best then
+        local keepingChallenger = false
+        if incumbent ~= nil and best ~= incumbent then
+            local incSecured = Points.Secured(incumbent, teamId)
+            local bestSecured = Points.Secured(best, teamId)
+            local incInvalidated = (incSecured and not bestSecured) or (incSecured and not state.secured)
+            if not incInvalidated and (incumbentDistance - bestDistance) < IMPLICIT_SWITCH_MARGIN then
+                if state.candidateKey ~= best.key or Clock.now < state.candidateSince then
+                    state.candidateKey = best.key
+                    state.candidateSince = Clock.now
+                end
+                if (Clock.now - state.candidateSince) < IMPLICIT_SWITCH_HOLD then
+                    best = incumbent
+                    keepingChallenger = true
+                end
+            end
+        end
+        if not state then
+            state = { key = nil, secured = false, leader = nil, candidateKey = nil, candidateSince = 0.0, exitSince = nil }
+            implicitFlags[squadKey] = state
+        end
+        local held = Points.Secured(best, teamId)
+        state.key = best.key
+        state.secured = held
+        state.leader = leader
+        if not holdingExit then
+            state.exitSince = nil
+        end
+        if not keepingChallenger then
+            state.candidateKey = nil
+            state.candidateSince = 0.0
+        end
         o.directorKey = best.key
-        local held = Points.Secured(best, bot.player.teamId)
         o.directorRole = held and 2 or 1
         o.defenderRole = held
         o.escort = nil
@@ -195,6 +285,7 @@ function SquadLead.Think(bot)
         end
         return nil
     end
+    clearImplicitFlag(teamId, squadId)
     clearSquadLeadFlag(o)
     -- Vehicle drivers (tanks/LVTs/cars) skip the 10-25 m pedestrian escort leash when no flag is ordered, so they
     -- keep pushing frontline objectives instead of parking idly behind the human squad leader.
@@ -226,7 +317,7 @@ function SquadLead.Move(bot, transform, deltaTime, Navigator, Steering)
     bot.objective.why = "with its squad leader " .. tostring(e.leader)
     bot.objective.activity = string.format("%.0f m from its spot by the leader", d)
     if d > 3 then
-        Navigator.NavigateTo(bot, transform, e.spot, deltaTime, d > 15)
+        Navigator.NavigateTo(bot, transform, e.spot, deltaTime, d > 15, true, ESCORT_NAV_OWNER)
     else
         Steering.LookAround(bot, transform, 2.0, deltaTime)
     end

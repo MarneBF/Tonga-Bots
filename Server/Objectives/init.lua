@@ -10,6 +10,7 @@ local Vehicles = require('../Vehicles')
 local Navigator = require('../Movement/Navigator')
 local Steering = require('../Movement/Steering')
 local BadGoals = require('../Movement/BadGoals')
+local Water = require('../Movement/Water')
 local GameMode = require('GameMode')
 local Points = require('Points')
 local Mcoms = require('Mcoms')
@@ -26,6 +27,11 @@ local Sectors = require('Sectors')
 local Reinforcements = require('Reinforcements')
 
 local Objectives = {}
+
+local HUNT_WATER_DEEP = 1.4 -- m water depth matching Water.IsDeep (EnterSwimStateDepth)
+local HUNT_WATER_SUBMERGED = 0.8 -- m below water surface before Water.InWater depth check
+local HUNT_WATER_MAX_DEPTH = 8.0 -- m vertical cap matching Water.IsDeep
+local HUNT_WATER_MAX_FEET = 6.0 -- m vertical cap matching Water.InWater
 
 -- This tick's counts: assigned[team][flagKey] bots going for a flag, insideByTeam[flagKey][team] of them inside it.
 -- relief[flagKey] counts defenders, incoming[playerId] tracks contributors still on the way.
@@ -384,21 +390,48 @@ function Objectives.Move(bot, transform, deltaTime, alive)
     return false
 end
 
+local function canHuntPosition(pos, team)
+    if Game and Game.IsOutsideCombatArea and team ~= nil and Game:IsOutsideCombatArea(pos, team) then
+        return false
+    end
+    if NavMesh and NavMesh.GetWaterSurface then
+        local surface = NavMesh:GetWaterSurface(pos)
+        if surface ~= nil then
+            local under = surface - pos.y
+            if under >= HUNT_WATER_DEEP and under < HUNT_WATER_MAX_DEPTH then
+                return false
+            end
+            if under > HUNT_WATER_SUBMERGED and under < HUNT_WATER_MAX_FEET
+                and RaycastManager and RaycastManager.Raycast and Water and Water.InWater
+                and Water.InWater(pos.x, pos.y, pos.z) then
+                return false
+            end
+        end
+    end
+    return true
+end
+
 -- No objective: hunt the nearest enemy on a navmesh path. True when there was one.
 function Objectives.Hunt(bot, transform, deltaTime, alive)
     local enemy = Perception.Find(alive, bot.combat.targetId)
     if not enemy then
         return false
     end
+    local enemyName = tostring(enemy.player and enemy.player.name)
+    local team = bot.player and bot.player.teamId
+    if not canHuntPosition(enemy.position, team) then
+        bot.objective.activity = string.format("holding - %s is outside bounds or in deep water", enemyName)
+        return false
+    end
     bot.objective.why = "no objective - hunting the nearest enemy"
-    bot.objective.activity = string.format("hunting %s", tostring(enemy.player.name))
+    bot.objective.activity = string.format("hunting %s", enemyName)
     -- (Not up onto a roof its paths just said it can't reach: it holds where it is.)
-    if BadGoals.TargetUnreachable(bot, enemy.position) then
-        bot.objective.activity = string.format("holding - %s stands where no path reaches", tostring(enemy.player.name))
+    if BadGoals.TargetUnreachable and BadGoals.TargetUnreachable(bot, enemy.position) then
+        bot.objective.activity = string.format("holding - %s stands where no path reaches", enemyName)
         return true
     end
     Stats.Add("huntTicks")
-    Navigator.NavigateTo(bot, transform, enemy.position, deltaTime, true, true)
+    Navigator.NavigateTo(bot, transform, enemy.position, deltaTime, true, true, "hunt")
     return true
 end
 
