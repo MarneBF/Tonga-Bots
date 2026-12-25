@@ -250,6 +250,7 @@ local function newUnwedgeState()
         pendingProbe = false,
         hadOrdinaryRecovery = false,
         wantPoseEdge = false,
+        wroteCrouch = false,
     }
 end
 
@@ -309,6 +310,7 @@ local function resetUnwedge(u, triggerExitEdge)
     u.cooldownUntil = 0.0
     u.pendingProbe = false
     u.hadOrdinaryRecovery = false
+    u.wroteCrouch = false
     if triggerExitEdge and wasActive then
         u.wantPoseEdge = true
     elseif not triggerExitEdge then
@@ -512,14 +514,17 @@ function Steering.IsPhysicallyStuck(bot, feet)
     return true, phys.stage
 end
 
-local function abortUnwedgeNonFailure(phys, fromConflict)
+local function abortUnwedgeNonFailure(phys, fromConflict, keepCrouch)
     local u = phys and phys.unwedge
     if not u or not u.active then
         return
     end
     u.active = false
     u.activeBit = 0
-    u.wantPoseEdge = true
+    u.wroteCrouch = false
+    if not keepCrouch then
+        u.wantPoseEdge = true
+    end
     if fromConflict then
         local untilAt = Clock.now + PHYS_STUCK.UNWEDGE_CONFLICT_COOLDOWN
         if untilAt > (u.cooldownUntil or 0.0) then
@@ -541,10 +546,10 @@ function Steering.CancelUnwedge(bot, fromConflict)
     phys.pendingMove = false
     phys.pendingDt = 0.0
     if phys.unwedge and phys.unwedge.active then
-        if (state.lowCeilingHold or 0.0) <= 0.0 then
+        if phys.unwedge.wroteCrouch and (state.lowCeilingHold or 0.0) <= 0.0 then
             bot.wantCrouch = false
         end
-        abortUnwedgeNonFailure(phys, fromConflict == true)
+        abortUnwedgeNonFailure(phys, fromConflict == true, bot.wantCrouch == true)
     end
 end
 
@@ -554,7 +559,7 @@ function Steering.OnTaskReset(bot)
         return
     end
     phys.backtrackExecTicks = 0
-    abortUnwedgeNonFailure(phys, false)
+    abortUnwedgeNonFailure(phys, false, bot and bot.wantCrouch == true)
 end
 
 function Steering.ResetPhysicalProgress(bot, feet, soldier)
@@ -589,6 +594,9 @@ function Steering.SettlePhysicalProgress(bot, soldier, feet)
         return
     end
     local phys = ensurePhys(state)
+    if phys.unwedge then
+        phys.unwedge.wroteCrouch = false
+    end
     local now = Clock.now
     if (phys.lastClock ~= nil and now < phys.lastClock)
         or (soldier ~= nil and phys.lastSoldier ~= nil and soldier ~= phys.lastSoldier) then
@@ -2298,10 +2306,10 @@ local function runUnwedgeStep(bot, state, transform, feet, deltaTime, keepView, 
     local allowed = canUnwedge == true and unwedgeAllowedByContext(bot, state)
     if u.active then
         if not allowed then
-            if (state.lowCeilingHold or 0.0) <= 0.0 then
+            if u.wroteCrouch and (state.lowCeilingHold or 0.0) <= 0.0 then
                 bot.wantCrouch = false
             end
-            abortUnwedgeNonFailure(phys, false)
+            abortUnwedgeNonFailure(phys, false, bot.wantCrouch == true)
         else
             local udx, udz = feet.x - u.startX, feet.z - u.startZ
             local uDist = math.sqrt(udx * udx + udz * udz)
@@ -2377,6 +2385,7 @@ local function runUnwedgeStep(bot, state, transform, feet, deltaTime, keepView, 
     move.crouch = false
     state.sprinting = false
     bot.wantCrouch = true
+    u.wroteCrouch = true
     state.lastMoveDirX = u.dirX
     state.lastMoveDirZ = u.dirZ
     checkCeiling(bot, state, feet, fx, fz, deltaTime, false)

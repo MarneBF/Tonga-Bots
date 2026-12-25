@@ -531,6 +531,9 @@ function Bot:Update(deltaTime, soldier, alive)
         branch = combatGoal
         Stats.Add("movingTicks")
     elseif mode == "hold" then
+        if phys then
+            phys.unwedgeBlocked = true
+        end
         branch = "combat hold" -- (a fight or a watch: no stuck state is touched)
     elseif mode == "navigate" then
         branch = "combat navigate"
@@ -568,6 +571,9 @@ function Bot:Update(deltaTime, soldier, alive)
         and mode ~= "owned" and not Melee.IsLocked(self) and not (mode == "hold" and self.combat and self.combat.targetVisible)
         and math.abs(move.forward) + math.abs(move.strafe) <= SWIM_IDLE_INPUT
         and (self.steer.water.swimming or Water.InWater(feet.x, feet.y, feet.z)) then
+        if phys then
+            phys.unwedgeBlocked = true
+        end
         local escapeGoal = (self.nav and self.nav.goal) or goal or (self.bounds and self.bounds.lastInside) or feet
         Steering.Steer(self, transform, escapeGoal, deltaTime, true, false, nil)
         branch = "swim exit"
