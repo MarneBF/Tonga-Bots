@@ -293,11 +293,18 @@ function Bot:Update(deltaTime, soldier, alive)
             steer.windowInfo = nil
             steer.backtrackTimer = 0.0
             steer.backtrackTo = nil
+            steer.backtrackFrom = nil
+            steer.backtrackIsCrumb = false
             steer.backtrackWater = false
             steer.backtrackStartX = nil
             steer.backtrackStartZ = nil
+            steer.lastBacktrackCrumb = nil
+            steer.lastBacktrackFrom = nil
+            steer.lastBacktrackEndAt = -1e9
             steer.swimBacktrackUntil = nil
             steer.dropVaultTimer = 0.0
+            steer.dropVaultFailPos = nil
+            steer.dropVaultFailUntil = 0.0
             steer.vaultHoldTimer = 0.0
             steer.viewYawKnown = false
         end

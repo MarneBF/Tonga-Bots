@@ -693,6 +693,8 @@ end
 local function clearBacktrack(steer)
     steer.backtrackTimer = 0
     steer.backtrackTo = nil
+    steer.backtrackFrom = nil
+    steer.backtrackIsCrumb = false
     steer.backtrackWater = false
     steer.swimBacktrackUntil = nil
     Stats.Add("swimBacktracksCleared")

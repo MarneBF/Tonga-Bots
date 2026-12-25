@@ -67,6 +67,19 @@ local ESCAPE_REACHABLE_MAX_DY = 1.8 -- m maximum vertical offset for a reachable
 local CHOKE_STREAK_WEIGHT = 0.9 -- influence stamp weight on repeated non-traffic stuck
 local CHOKE_LONG_STUCK_WEIGHT = 1.6 -- influence stamp weight on non-traffic long stuck
 local REDIRECT_FAIL_COOLDOWN = 8.0 -- s cooldown to bypass GetClosestReachable after long-stuck on a substitute path
+local ESCAPE_OPT = {
+    CRUMB_FAIL_TTL = 25.0, -- s cooldown before reusing a failed or looping breadcrumb
+    CRUMB_FAIL_RADIUS = 2.0, -- m horizontal match radius for a failed breadcrumb
+    CRUMB_FAIL_MAX_DY = 2.5, -- m vertical match span for a failed breadcrumb
+    CRUMB_FAIL_CAP = 8, -- max per-bot failed breadcrumb records kept
+    CRUMB_RETURN_WINDOW = 20.0, -- s window linking a finished backtrack back to its origin stuck spot
+    CRUMB_RETURN_RADIUS = 3.0, -- m radius matching a return to the same stuck spot after backing out
+    CRUMB_PROBE_LEN = 1.8, -- m short clearance probe toward a candidate escape breadcrumb
+    CRUMB_MAX_PROBES = 4, -- max breadcrumb clearance ray probes per PickEscapeCrumb call
+    CRUMB_WALKABLE_NY = 0.65, -- minimum hit normal.y treated as walkable slope (matching probeBlocked)
+    DROP_VAULT_COOLDOWN = 20.0, -- s per-spot cooldown after a drop vault fails to descend
+    DROP_VAULT_RADIUS = 2.5, -- m radius grouping repeated failed drop vaults at the same ledge
+}
 
 -- Obstacle probes: no water, ragdolls, soldiers or phantoms, with detail collision (railings and props only have
 -- detail collision - without it the probes walked through them).
@@ -222,9 +235,15 @@ local function newState()
         lastTrafficStuckAt = -1e9,
         backtrackTimer = 0.0,
         backtrackTo = nil,
+        backtrackFrom = nil,
+        backtrackIsCrumb = false,
         backtrackWater = false,
         backtrackStartX = nil,
         backtrackStartZ = nil,
+        lastBacktrackCrumb = nil,
+        lastBacktrackFrom = nil,
+        lastBacktrackEndAt = -1e9,
+        failedCrumbs = nil,
         swimBacktrackUntil = nil,
         crumbs = {},
         turnSlowTime = 0.0,
@@ -245,6 +264,8 @@ local function newState()
         windowInfo = nil,       -- the level's window volume (Windows.lua: width, depth, cosMax); nil for one found by rays
         dropVaultTimer = 0.0,   -- > 0: long-stuck above a lower navmesh waypoint - straight at it, vaulting
         dropVaultFromY = 0.0,   -- ... the height it started at (down 0.6 m+: it got over)
+        dropVaultFailPos = nil,
+        dropVaultFailUntil = 0.0,
         vaultHoldTimer = 0.0,   -- > 0: holding EIAJump+EIAVault briefly so Frostbite enters mantle reliably
         vaultCommit = nil,      -- tracks progress after a smart vault to avoid re-jumping unvaultable props
         vaultFailed = nil,      -- per-cell cooldown table for failed smart vaults
@@ -613,20 +634,163 @@ local function setWorldDetour(state, dx, dz, yaw, duration, minCommit, fromStuck
 end
 
 -- A swimmer without an exit can follow its own trail. Bound the lifetime even if another task takes control.
-local function followTrail(state, feet, point, duration)
+local function followTrail(state, feet, point, duration, isCrumb)
     state.backtrackTo = point
+    state.backtrackFrom = feet
+    state.backtrackIsCrumb = isCrumb == true
     state.backtrackTimer = duration
     state.backtrackWater = false
     state.backtrackStartX = nil
     state.backtrackStartZ = nil
+    state.progressMark = feet
+    state.progressTimer = STUCK_PERIOD
     clearDetour(state)
     local swimming = state.water.swimming or Water.InWater(feet.x, feet.y, feet.z)
     state.swimBacktrackUntil = swimming and Clock.now + duration or nil
 end
 
+local function isCrumbFailed(state, point)
+    local list = state.failedCrumbs
+    if not list then
+        return false
+    end
+    local now = Clock.now
+    for i = 1, #list do
+        local rec = list[i]
+        if rec.untilTime > now
+            and flatDistance(rec, point) < ESCAPE_OPT.CRUMB_FAIL_RADIUS
+            and math.abs(rec.y - point.y) <= ESCAPE_OPT.CRUMB_FAIL_MAX_DY then
+            return true
+        end
+    end
+    return false
+end
+
+local function markCrumbFailed(state, point)
+    if not point then
+        return
+    end
+    local list = state.failedCrumbs
+    if not list then
+        list = {}
+        state.failedCrumbs = list
+    end
+    local now = Clock.now
+    local untilTime = now + ESCAPE_OPT.CRUMB_FAIL_TTL
+    local slot = nil
+    local oldestIdx, oldestTime = 1, math.huge
+    for i = 1, #list do
+        local rec = list[i]
+        if flatDistance(rec, point) < ESCAPE_OPT.CRUMB_FAIL_RADIUS
+            and math.abs(rec.y - point.y) <= ESCAPE_OPT.CRUMB_FAIL_MAX_DY then
+            rec.x, rec.y, rec.z, rec.untilTime = point.x, point.y, point.z, untilTime
+            return
+        end
+        if rec.untilTime <= now and not slot then
+            slot = rec
+        elseif rec.untilTime < oldestTime then
+            oldestIdx, oldestTime = i, rec.untilTime
+        end
+    end
+    if slot then
+        slot.x, slot.y, slot.z, slot.untilTime = point.x, point.y, point.z, untilTime
+    elseif #list < ESCAPE_OPT.CRUMB_FAIL_CAP then
+        list[#list + 1] = { x = point.x, y = point.y, z = point.z, untilTime = untilTime }
+    else
+        local rec = list[oldestIdx]
+        rec.x, rec.y, rec.z, rec.untilTime = point.x, point.y, point.z, untilTime
+    end
+end
+
+function Steering.MarkCrumbFailed(state, point)
+    if state and point then
+        markCrumbFailed(state, point)
+    end
+end
+
+local function isBlockedHit(hit)
+    return hit ~= false and hit ~= nil and (type(hit) ~= "number" or hit < ESCAPE_OPT.CRUMB_WALKABLE_NY)
+end
+
+local function crumbLineClear(feet, point, dist, allowWater)
+    if not (RaycastManager and RaycastManager.RaycastHits) then
+        return true
+    end
+    local reach = math.min(math.max(dist - 0.3, 0.4), ESCAPE_OPT.CRUMB_PROBE_LEN)
+    local frac = reach / dist
+    local ux = (point.x - feet.x) / dist
+    local uz = (point.z - feet.z) / dist
+    local tx, tz = feet.x + ux * reach, feet.z + uz * reach
+    local endY = feet.y + (point.y - feet.y) * frac
+    if allowWater then
+        local chest = RaycastManager:RaycastHits(OBSTACLE_FLAGS,
+            vector.create(feet.x, feet.y + CHEST_HEIGHT, feet.z), vector.create(tx, endY + CHEST_HEIGHT, tz),
+            PROBE_REACH)
+        return not isBlockedHit(chest)
+    end
+    local chest, knee = RaycastManager:RaycastHits(OBSTACLE_FLAGS,
+        vector.create(feet.x, feet.y + CHEST_HEIGHT, feet.z), vector.create(tx, endY + CHEST_HEIGHT, tz),
+        vector.create(feet.x, feet.y + KNEE_HEIGHT, feet.z), vector.create(tx, endY + KNEE_HEIGHT, tz),
+        PROBE_REACH)
+    return not isBlockedHit(chest) and not isBlockedHit(knee)
+end
+
+-- Selects a non-failed breadcrumb for backing out (preferring an unobstructed slope-aware line within a bounded probe
+-- budget, falling back to the newest non-failed crumb if all probed crumbs graze an obstacle) and trims newer dead-end
+-- crumbs beyond it so subsequent escapes retreat monotonically instead of walking back into the dead-end stub.
+function Steering.PickEscapeCrumb(state, feet, minDist, maxDist, maxDy, checkClear, fallbackMinDist, fallbackMaxDy, allowWater)
+    local crumbs = state and state.crumbs
+    if not crumbs or #crumbs == 0 then
+        return nil
+    end
+    local inWater = allowWater == true
+    local chosenIdx, fallbackClearIdx = nil, nil
+    local firstUnfailedIdx, firstFallbackUnfailedIdx = nil, nil
+    local probesLeft = checkClear and ESCAPE_OPT.CRUMB_MAX_PROBES or 0
+    for ci = #crumbs, 1, -1 do
+        local c = crumbs[ci]
+        local cd = flatDistance(feet, c)
+        local dy = math.abs(c.y - feet.y)
+        local inPrimary = cd >= minDist and cd <= maxDist and dy <= maxDy
+        local inFallback = (not inPrimary) and fallbackMinDist ~= nil
+            and cd >= fallbackMinDist and cd < minDist and dy <= (fallbackMaxDy or maxDy)
+        if (inPrimary or inFallback) and not isCrumbFailed(state, c) and (inWater or not Water.IsDeep(c)) then
+            if inPrimary and not firstUnfailedIdx then
+                firstUnfailedIdx = ci
+            elseif inFallback and not firstFallbackUnfailedIdx then
+                firstFallbackUnfailedIdx = ci
+            end
+            local clear = not checkClear
+            if checkClear and probesLeft > 0 then
+                probesLeft -= 1
+                clear = crumbLineClear(feet, c, cd, inWater)
+            end
+            if clear then
+                if inPrimary then
+                    chosenIdx = ci
+                    break
+                elseif not fallbackClearIdx then
+                    fallbackClearIdx = ci
+                end
+            elseif checkClear and probesLeft <= 0 then
+                break
+            end
+        end
+    end
+    local pickIdx = chosenIdx or fallbackClearIdx or firstUnfailedIdx or firstFallbackUnfailedIdx
+    if not pickIdx then
+        return nil
+    end
+    local picked = crumbs[pickIdx]
+    for i = #crumbs, pickIdx + 1, -1 do
+        table.remove(crumbs, i)
+    end
+    return picked
+end
+
 -- Little progress over STUCK_PERIOD while trying to move: jump a knee-high ledge or hop down a lip, else a hard sideways
 -- detour (with a jump); block the cell ahead for paths; three windows at one spot is a long stuck.
-local function checkStuck(bot, state, feet, dx, dz, distance, trustPath, goalDx, goalDz, waterHeld)
+local function checkStuck(bot, state, feet, dx, dz, distance, trustPath, goalDx, goalDz, waterHeld, backtracking)
     local gdx = goalDx or dx
     local gdz = goalDz or dz
     local probeDx, probeDz = dx, dz
@@ -636,20 +800,43 @@ local function checkStuck(bot, state, feet, dx, dz, distance, trustPath, goalDx,
             probeDx, probeDz = gdx / gl, gdz / gl
         end
     end
-    local backingDetour = state.detourTimer > 0
+    local backingDetour = not backtracking and state.detourTimer > 0
         and (not trustPath or math.abs(state.detourYaw or 0) > DETOUR_NO_SPRINT_YAW)
     local anchorDist = state.stuckAnchor and flatDistance(feet, state.stuckAnchor) or math.huge
     local anchorForward = state.stuckAnchor
         and ((feet.x - state.stuckAnchor.x) * gdx + (feet.z - state.stuckAnchor.z) * gdz) or math.huge
     local markForward = state.progressMark
         and ((feet.x - state.progressMark.x) * gdx + (feet.z - state.progressMark.z) * gdz) or math.huge
-    local inCulDeSac = not trustPath and state.stuckStreak > 0
+    local inCulDeSac = not backtracking and not trustPath and state.stuckStreak > 0
         and anchorDist < CULDESAC_ANCHOR_RADIUS and anchorForward < STUCK_DISTANCE
     local noProgress = state.progressMark ~= nil and (
         flatDistance(feet, state.progressMark) < STUCK_DISTANCE
         or ((backingDetour or inCulDeSac) and markForward < STUCK_DISTANCE)
     )
     if noProgress then
+        if backtracking then
+            -- Stalled while backing out: retire failed dry-land breadcrumbs and abort backtrack so detours are not
+            -- cleared on the next tick (keep canal entry crumbs for swimmers escalating from 2.2 s to 5.0 s retreat).
+            if state.backtrackIsCrumb and not (state.water.swimming or Water.InWater(feet.x, feet.y, feet.z)) then
+                markCrumbFailed(state, state.backtrackTo)
+            end
+            state.backtrackTimer = 0.0
+            state.backtrackTo = nil
+            state.backtrackFrom = nil
+            state.backtrackIsCrumb = false
+            state.backtrackWater = false
+            state.backtrackStartX = nil
+            state.backtrackStartZ = nil
+            state.swimBacktrackUntil = nil
+        elseif state.lastBacktrackCrumb ~= nil and state.lastBacktrackFrom ~= nil
+            and Clock.now - (state.lastBacktrackEndAt or -1e9) < ESCAPE_OPT.CRUMB_RETURN_WINDOW
+            and flatDistance(feet, state.lastBacktrackFrom) < ESCAPE_OPT.CRUMB_RETURN_RADIUS
+            and math.abs(feet.y - state.lastBacktrackFrom.y) <= ESCAPE_OPT.CRUMB_FAIL_MAX_DY then
+            -- Backed out along a breadcrumb and ended right back at the same stuck spot: retire that crumb.
+            markCrumbFailed(state, state.lastBacktrackCrumb)
+            state.lastBacktrackCrumb = nil
+            state.lastBacktrackFrom = nil
+        end
         local goalDy = state.steerGoalY and state.steerGoalY - feet.y or 0
         local stuckKind, yieldSide, blockerId, blockerIsHuman = LocalNav.ClassifyStuck(bot, feet, probeDx, probeDz, goalDy)
         if stuckKind == "traffic" then
@@ -673,10 +860,14 @@ local function checkStuck(bot, state, feet, dx, dz, distance, trustPath, goalDx,
                     if not Water.StepIntoWater(feet, sx, sz, sideCand, feet.y, false)
                         and not probeBlocked(feet, sx, sz, CHEST_HEIGHT, 1.8) then
                         state.backtrackTo = sideCand
+                        state.backtrackFrom = feet
+                        state.backtrackIsCrumb = false
                         state.backtrackTimer = 1.2
                         state.backtrackWater = true
                         state.backtrackStartX = feet.x
                         state.backtrackStartZ = feet.z
+                        state.progressMark = feet
+                        state.progressTimer = STUCK_PERIOD
                     end
                 else
                     setWorldDetour(state, probeDx, probeDz, yieldSide * 0.95, 0.85, DETOUR_MIN_COMMIT, true)
@@ -721,10 +912,14 @@ local function checkStuck(bot, state, feet, dx, dz, distance, trustPath, goalDx,
                     clearDetour(state)
                     state.recoveryPoint, state.recoveryFrom, state.recoveryAt, state.recoveryTicks = recPoint, feet, Clock.now, 0
                     state.backtrackTo = recPoint
+                    state.backtrackFrom = feet
+                    state.backtrackIsCrumb = false
                     state.backtrackTimer = 1.6
                     state.backtrackWater = true
                     state.backtrackStartX = feet.x
                     state.backtrackStartZ = feet.z
+                    state.progressMark = feet
+                    state.progressTimer = STUCK_PERIOD
                     Stats.Add("recoveryProbed")
                 end
             end
@@ -772,7 +967,8 @@ local function checkStuck(bot, state, feet, dx, dz, distance, trustPath, goalDx,
             end
         end
         bot.nav.stuck = true
-        if stuckKind == "blocked" then
+        local hasNoPath = bot.nav ~= nil and #bot.nav.path == 0 and (bot.nav.failed or 0) >= 1
+        if stuckKind == "blocked" and not hasNoPath then
             NavMesh:MarkBlocked(feet + vector.create(probeDx * 1.5, 0, probeDz * 1.5), 1.0, 20)
         end
         Stats.Add("stuckMoves")
@@ -790,28 +986,17 @@ local function checkStuck(bot, state, feet, dx, dz, distance, trustPath, goalDx,
                     LocalNav.NoteChokeSpot(bot.player and bot.player.teamId, feet, CHOKE_STREAK_WEIGHT)
                 end
                 -- Already failed one recovery at this pocket: pull back along own recent trail before wedging into a longStuck.
-                local bestCrumb = nil
-                if #state.crumbs >= 2 then
-                    for ci = #state.crumbs, 1, -1 do
-                        local c = state.crumbs[ci]
-                        local cd = flatDistance(feet, c)
-                        if cd >= 3.5 and cd <= 10.0 and math.abs(c.y - feet.y) <= 2.2 then
-                            bestCrumb = c
-                            break
-                        elseif not bestCrumb and cd >= 2.2 and cd < 3.5 and math.abs(c.y - feet.y) <= 1.8 then
-                            bestCrumb = c
-                        end
-                    end
-                end
+                local inWaterNow = state.water.swimming or Water.InWater(feet.x, feet.y, feet.z)
+                local bestCrumb = Steering.PickEscapeCrumb(state, feet, 3.5, 10.0, 2.2, true, 2.2, 1.8, inWaterNow)
                 if bestCrumb then
-                    followTrail(state, feet, bestCrumb, TRAIL_BACKTRACK_TIME)
+                    followTrail(state, feet, bestCrumb, TRAIL_BACKTRACK_TIME, true)
                     if waterHeld then
                         state.backtrackWater = true
                     end
                 elseif not triedReachEscape then
                     local reachEscape = findReachableEscape(bot, feet)
                     if reachEscape then
-                        followTrail(state, feet, reachEscape, TRAIL_BACKTRACK_TIME)
+                        followTrail(state, feet, reachEscape, TRAIL_BACKTRACK_TIME, false)
                         Stats.Add("recoveryReachableEscape")
                     end
                 end
@@ -821,7 +1006,12 @@ local function checkStuck(bot, state, feet, dx, dz, distance, trustPath, goalDx,
                 -- Drop vault: next path point close and 0.6-3 m lower means the navmesh drops over what holds the bot (a
                 -- railing, a low wall) - vault straight at it for 3 s, no detour. (Not in water: swimmers climb out.)
                 local waypointDrop = state.steerGoalY and feet.y - state.steerGoalY or 0
-                if not waterHeld and trustPath and distance < 6 and waypointDrop >= 0.6 and waypointDrop <= 3
+                local dropVaultCooling = state.dropVaultFailPos ~= nil
+                    and Clock.now < (state.dropVaultFailUntil or 0)
+                    and flatDistance(feet, state.dropVaultFailPos) < ESCAPE_OPT.DROP_VAULT_RADIUS
+                    and math.abs(feet.y - state.dropVaultFailPos.y) <= FLOOR_MISMATCH_DY
+                if not waterHeld and not dropVaultCooling and trustPath and distance < 6
+                    and waypointDrop >= 0.6 and waypointDrop <= 3
                     and state.dropVaultTimer <= 0
                     and not state.water.swimming and not Water.InWater(feet.x, feet.y, feet.z) then
                     state.dropVaultTimer = 3.0
@@ -857,20 +1047,29 @@ local function checkStuck(bot, state, feet, dx, dz, distance, trustPath, goalDx,
                 if not redirectDropped and Steering.OnLongStuck then
                     Steering.OnLongStuck(bot, feet, distance)
                 end
-                -- Not in a window escape or drop vault: back out along own breadcrumbs to the newest one 5-16 m away, then re-plan.
+                -- Not in a window escape or drop vault: back out along own breadcrumbs to a clear non-failed crumb
+                -- 5-16 m away, falling back to an open reachable escape spot if breadcrumbs are blocked or exhausted.
                 if state.windowTimer <= 0 and state.dropVaultTimer <= 0
                     and (not waterHeld or state.backtrackTimer <= 0) then
-                    for k = #state.crumbs, 1, -1 do
-                        local back = flatDistance(state.crumbs[k], feet)
-                        if back >= 5 and back <= 16 then
-                            followTrail(state, feet, state.crumbs[k], LONG_BACKTRACK_TIME)
+                    local inWaterNow = state.water.swimming or Water.InWater(feet.x, feet.y, feet.z)
+                    local backCrumb = Steering.PickEscapeCrumb(state, feet, 5.0, 16.0, 2.5, true, nil, nil, inWaterNow)
+                    if backCrumb then
+                        local back = flatDistance(backCrumb, feet)
+                        followTrail(state, feet, backCrumb, LONG_BACKTRACK_TIME, true)
+                        if waterHeld then
+                            state.backtrackWater = true
+                        end
+                        Stats.Add("backtracks")
+                        Log.Limited("backtrack", string.format("%s: long stuck at [%.1f, %.1f, %.1f], %.0f m from the point - backing out %.1f m along its own way",
+                            bot.name, feet.x, feet.y, feet.z, distance, back))
+                    elseif not triedReachEscape then
+                        local reachEscape = findReachableEscape(bot, feet)
+                        if reachEscape then
+                            followTrail(state, feet, reachEscape, LONG_BACKTRACK_TIME, false)
                             if waterHeld then
                                 state.backtrackWater = true
                             end
-                            Stats.Add("backtracks")
-                            Log.Limited("backtrack", string.format("%s: long stuck at [%.1f, %.1f, %.1f], %.0f m from the point - backing out %.1f m along its own way",
-                                bot.name, feet.x, feet.y, feet.z, distance, back))
-                            break
+                            Stats.Add("recoveryReachableEscape")
                         end
                     end
                 end
@@ -1132,7 +1331,23 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath,
             local wasWaterBacktrack = state.backtrackWater == true
             local escapedFar = wasWaterBacktrack and state.backtrackStartX ~= nil
                 and ((feet.x - state.backtrackStartX) ^ 2 + (feet.z - state.backtrackStartZ) ^ 2) >= WATER_BLOCK.ESCAPE_REPLAN_DIST_SQ
+            local moveFrom = state.backtrackFrom or state.progressMark
+            if not wasWaterBacktrack and moveFrom ~= nil
+                and flatDistance(feet, moveFrom) >= STUCK_DISTANCE then
+                -- Completed real escape movement: reset the progress window from the new spot so inCulDeSac does not
+                -- immediately count the retreat itself as no forward progress.
+                state.progressMark = feet
+                state.progressTimer = STUCK_PERIOD
+            end
+            if not wasWaterBacktrack and state.backtrackIsCrumb and state.backtrackTo then
+                state.lastBacktrackCrumb = state.backtrackTo
+                state.lastBacktrackFrom = state.backtrackFrom
+                state.lastBacktrackEndAt = Clock.now
+            end
             state.backtrackTimer = 0
+            state.backtrackTo = nil
+            state.backtrackFrom = nil
+            state.backtrackIsCrumb = false
             state.backtrackWater = false
             state.backtrackStartX = nil
             state.backtrackStartZ = nil
@@ -1154,6 +1369,8 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath,
             end
         end
     elseif state.backtrackTimer <= 0 then
+        state.backtrackFrom = nil
+        state.backtrackIsCrumb = false
         state.backtrackWater = false
         state.backtrackStartX = nil
         state.backtrackStartZ = nil
@@ -1535,10 +1752,14 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath,
             end
             if escape then
                 state.backtrackTo = escape
+                state.backtrackFrom = feet
+                state.backtrackIsCrumb = false
                 state.backtrackTimer = trustPath and 1.6 or 2.5
                 state.backtrackWater = true
                 state.backtrackStartX = feet.x
                 state.backtrackStartZ = feet.z
+                state.progressMark = feet
+                state.progressTimer = STUCK_PERIOD
                 state.swimBacktrackUntil = nil
                 state.water.holdTime = 0
                 state.steerGoalY = nil
@@ -1843,7 +2064,7 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath,
     end
     state.progressTimer -= deltaTime
     if not vaultActive and (not state.progressMark or state.progressTimer <= 0) then
-        checkStuck(bot, state, feet, dx, dz, distance, trustPath, preDetourDx, preDetourDz)
+        checkStuck(bot, state, feet, dx, dz, distance, trustPath, preDetourDx, preDetourDz, false, backtracking)
     end
     -- The next point's height is this tick's only: set again by the next caller that knows it (a direct Steer with no
     -- height - a revive walk, the way back into the combat area - must not reuse the last waypoint's).
@@ -1907,7 +2128,13 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath,
         state.dropVaultTimer -= deltaTime
         if feet.y < state.dropVaultFromY - 0.6 then
             state.dropVaultTimer = 0
+            state.dropVaultFailPos = nil
+            state.dropVaultFailUntil = 0.0
             Stats.Add("dropVaultsDown")
+        elseif state.dropVaultTimer <= 0 then
+            state.dropVaultTimer = 0
+            state.dropVaultFailPos = feet
+            state.dropVaultFailUntil = Clock.now + ESCAPE_OPT.DROP_VAULT_COOLDOWN
         elseif state.jumpCooldown <= 0 and facing > 0.85 and hasHeadroom(feet, 2.3)
             and hasHeadroom(feet + vector.create(dx, 0, dz), 2.3) then
             move.jump = true
@@ -2006,6 +2233,9 @@ function Steering.TakeWindow(bot, wall, dx, dz, key, window)
     state.windowInfo = window
     clearDetour(state)
     state.backtrackTimer = 0
+    state.backtrackTo = nil
+    state.backtrackFrom = nil
+    state.backtrackIsCrumb = false
     state.backtrackWater = false
     state.backtrackStartX = nil
     state.backtrackStartZ = nil
@@ -2023,6 +2253,8 @@ function Steering.Reset(bot)
         return
     end
     state.dropVaultTimer = 0.0
+    state.dropVaultFailPos = nil
+    state.dropVaultFailUntil = 0.0
     state.vaultHoldTimer = 0.0
     state.vaultCommit = nil
     state.jumpCooldown = 0.0
@@ -2033,9 +2265,17 @@ function Steering.Reset(bot)
     state.windowInfo = nil
     state.backtrackTimer = 0.0
     state.backtrackTo = nil
+    state.backtrackFrom = nil
+    state.backtrackIsCrumb = false
     state.backtrackWater = false
     state.backtrackStartX = nil
     state.backtrackStartZ = nil
+    state.lastBacktrackCrumb = nil
+    state.lastBacktrackFrom = nil
+    state.lastBacktrackEndAt = -1e9
+    if state.failedCrumbs then
+        table.clear(state.failedCrumbs)
+    end
     state.swimBacktrackUntil = nil
     state.detourTimer = 0.0
     state.detourDirX = nil
