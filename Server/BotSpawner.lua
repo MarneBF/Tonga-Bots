@@ -42,6 +42,7 @@ end
 local shipBorneCache = {}
 local spotCache = {} -- teamId -> { at, spots = { position } }
 local refusedBeacons = {} -- beacon id -> Clock.now until which it is skipped
+local refusedVehicles = {} -- vehicle id -> Clock.now until which mobile/gunner deploy is skipped
 local function hqAfloat(teamId, points)
     local key = (Game:GetMapName() or "") .. ":" .. tostring(Game:GetGameMode() or "") .. ":" .. teamId
     if shipBorneCache[key] == nil then
@@ -69,6 +70,8 @@ local FRONTLINE_CONTESTED_BONUS = 0.35 -- pressure added when an active objectiv
 local FRONTLINE_SECTOR_BONUS = 0.35 -- pressure added in sector modes while hostile objectives remain
 local FRONTLINE_SQUAD_CHANCE_MAX = 0.85 -- max squad-spawn probability under full frontline pressure
 local FRONTLINE_BEACON_MAX_DIST = 180.0 -- m: max distance from an active objective for priority squad-beacon deploy
+local FRONTLINE_HALFTRACK_MAX_DIST = 175.0 -- m: max distance from an active objective for team halftrack mobile spawn
+local SQUAD_VEHICLE_MAX_DIST = 220.0 -- m: max distance from an active objective for squadmate tank/halftrack gunner deploy
 local FRONTLINE_SPAWN_METRIC_DIST = 140.0 -- m: max distance from an active objective counted as a frontline spawn
 local FRONTLINE_MATE_SPREAD = 25.0 -- m: distance band for choosing randomly among the two frontmost teammate candidates
 local FRONTLINE_FLAG_WEIGHT_FLOOR = 60.0 -- m: distance floor for inverse-distance weighted random across safe flags
@@ -241,6 +244,7 @@ function BotSpawner.OnLevelLoaded()
     shipBorneCache = {}
     spotCache = {}
     refusedBeacons = {}
+    refusedVehicles = {}
 end
 
 -- The loaded kits as { side, class, kit }.
@@ -1111,6 +1115,102 @@ local function trySquadBeacon(bot, teamId, targets, ashoreHqs, priorityOnly)
     return false, nil, true
 end
 
+local function enemyNearVehicle(pos, teamId, range)
+    local rangeSq = range * range
+    for _, entry in ipairs(Perception.Alive()) do
+        if entry.team ~= teamId and (entry.team == 1 or entry.team == 2) and entry.feet then
+            local dx = entry.feet.x - pos.x
+            local dz = entry.feet.z - pos.z
+            if dx * dx + dz * dz <= rangeSq then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+-- Deploys into a squadmate's tank/halftrack gunner seat (prioritising a human squadmate) or onto a friendly
+-- frontline halftrack acting as a team mobile spawn point.
+local function tryMobileSpawnVehicle(bot, teamId, targets, ashoreHqs, allowSquad, allowTeamHalftrack)
+    local player = bot.player
+    local eligible = {}
+    for _, v in ipairs(Vehicles.List()) do
+        local ent = v.entity
+        local pos = v.position
+        if v.groundHull and ent and ent.isValid and ent.acceptsPlayers and pos
+            and Clock.now >= (refusedVehicles[v.id] or 0)
+            and not Game:IsOutsideCombatArea(pos, teamId)
+            and (not ashoreHqs or ashore(pos, ashoreHqs)) then
+            local healthy = not (v.health and v.maxHealth and v.maxHealth > 0 and v.health / v.maxHealth < 0.28)
+            local freeSeat = false
+            if healthy and ent.entryCount > 1 then
+                for s = 1, ent.entryCount - 1 do
+                    if not ent:GetPlayerInEntry(s) then
+                        freeSeat = true
+                        break
+                    end
+                end
+            end
+            if freeSeat then
+                local lower = (v.type or ""):lower()
+                local isHalftrack = lower:find("/veh_halftrack_", 1, true) ~= nil
+                local driver = ent:GetPlayerInEntry(0)
+                local squadMatch = allowSquad and player.squadId ~= 0 and driver and driver.isValid and driver ~= player
+                    and driver.teamId == teamId and driver.squadId == player.squadId
+                    and (v.armour or isHalftrack)
+                local d = (#targets > 0) and frontlineDistance(pos, targets) or math.huge
+                if squadMatch then
+                    local humanDriven = driver.onlineId ~= 0
+                    if humanDriven or d <= SQUAD_VEHICLE_MAX_DIST then
+                        local score = (d < math.huge and d or 80.0) - (humanDriven and 90.0 or 20.0)
+                        local shortType = (v.type or "?"):match("[^/]+$") or "vehicle"
+                        table.insert(eligible, {
+                            v = v,
+                            squadVehicle = true,
+                            humanDriven = humanDriven,
+                            distance = score,
+                            label = (humanDriven and "human squadmate's " or "squadmate's ") .. shortType,
+                        })
+                    end
+                elseif allowTeamHalftrack and isHalftrack and (v.crewTeam == teamId or (v.crewTeam == 0 and v.lastTeam == teamId)) then
+                    if ashoreHqs ~= nil or d <= FRONTLINE_HALFTRACK_MAX_DIST then
+                        if v.crewTeam == teamId or not enemyNearVehicle(pos, teamId, 18.0) then
+                            local shortType = (v.type or "?"):match("[^/]+$") or "halftrack"
+                            table.insert(eligible, {
+                                v = v,
+                                squadVehicle = false,
+                                humanDriven = false,
+                                distance = d,
+                                label = "mobile-spawn " .. shortType,
+                            })
+                        end
+                    end
+                end
+            end
+        end
+    end
+    if #eligible == 0 then
+        return false, nil, false
+    end
+    table.sort(eligible, compareByDistance)
+    local pick = eligible[1]
+    local chance = pick.humanDriven and 0.80 or (pick.squadVehicle and 0.45 or 0.38)
+    if math.random() >= chance then
+        return false, nil, false
+    end
+    local result = player:SpawnOnVehicle(pick.v.entity)
+    Log.Limited("vehicle spawn", string.format("%s deploys into %s at [%.0f, %.0f] -> %d", bot.name, pick.label,
+        pick.v.position.x, pick.v.position.z, result))
+    if result == 0 then
+        bot.shipBorneAt = nil
+        Stats.Add(pick.squadVehicle and "spawnsInSquadVehicle" or "spawnsOnHalftrack")
+        return true, pick.label, true
+    end
+    Stats.Add("vehicleSpawnRefused")
+    refusedVehicles[pick.v.id] = Clock.now + 30
+    return false, nil, true
+end
+
 local function spawnTransform(bot)
     local player = bot.player
     local teamId = player.teamId
@@ -1226,6 +1326,13 @@ local function spawnTransform(bot)
             Flying.GunnerSeatRefused(plane)
         end
     end
+    -- Deploy into a squadmate's tank/halftrack gunner seat (prioritising human drivers) or a frontline halftrack.
+    if squadSpawn and not firstSectorDefender then
+        local vehOk, vehWhere = tryMobileSpawnVehicle(bot, teamId, personalTargets, shipBorne and hqs or nil, true, true)
+        if vehOk then
+            return nil, vehWhere, true, hasOrderTarget and { orderTarget = true } or nil, personalTargets
+        end
+    end
     if squadSpawn and pressure == 0 and not hasOrderTarget and not beaconTried and player.squadId ~= 0 then
         local ok, where, tried = trySquadBeacon(bot, teamId, personalTargets, shipBorne and hqs or nil, false)
         beaconTried = beaconTried or tried
@@ -1267,6 +1374,13 @@ local function spawnTransform(bot)
         local ok, where = trySquadBeacon(bot, teamId, personalTargets, shipBorne and hqs or nil, false)
         if ok then
             return nil, where, true, hasOrderTarget and { orderTarget = true } or nil, personalTargets
+        end
+    end
+    -- Team-wide frontline halftrack mobile spawn (even without a squad spawn, matching BFV's mobile spawn icon).
+    if not squadSpawn and not firstSectorDefender and (#personalTargets > 0 or shipBorne) then
+        local htOk, htWhere = tryMobileSpawnVehicle(bot, teamId, personalTargets, shipBorne and hqs or nil, false, true)
+        if htOk then
+            return nil, htWhere, true, hasOrderTarget and { orderTarget = true } or nil, personalTargets
         end
     end
     -- Held frontline flag: also tried when a squad spawn did not succeed, using distance-weighted random across safe

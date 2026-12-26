@@ -676,6 +676,7 @@ function Driving.TakeOver(bot)
             for seat = 0, v.entity.entryCount - 1 do
                 if v.entity:GetPlayerInEntry(seat) == bot.player then
                     local d = newTrip(v.id, v.entity, v.type, seat, nil, seat == 0 and "driving" or "riding")
+                    d.fromVehicleSpawn = (seat >= 1)
                     d.progressMark, d.startPosition = v.position, v.position
                     classifyDriverTrip(d, v.type)
                     if seat == 0 then
@@ -898,14 +899,15 @@ function Driving.Consider(bot, feet, goal)
     for _, v in ipairs(Vehicles.List()) do
         local id = v.id
         local isWatercraft = watercraftType(v.type)
-        local rideRange = (onShip and isWatercraft) and CLAIM_RANGE or RIDE_RANGE
+        local driver = v.entity.isValid and v.entity:GetPlayerInEntry(0) or nil
+        local humanDriver = driver ~= nil and driver ~= bot.player and driver.teamId == team and driver.onlineId ~= 0
+        local rideRange = (onShip and isWatercraft) and CLAIM_RANGE or (humanDriver and 36.0 or RIDE_RANGE)
         local movingFast = isWatercraft and ((v.velocityX or 0) ^ 2 + (v.velocityZ or 0) ^ 2) >= 16.0
         if drivableType(v.type) and id ~= bot.avoidVehicleId and v.entity.isValid and v.entity.acceptsPlayers
             and not movingFast and flat(feet, v.position) <= rideRange and not unloads[id]
             and not Bounds.IsOutside(v.position, team) -- (after the cheap range test: a native call per vehicle)
             and not (justLanded and isWatercraft)
             and not (amphibiousType(v.type) and Driving.Walled(v.position)) then
-            local driver = v.entity:GetPlayerInEntry(0)
             -- (A watercraft's driver may still be walking to it: its claim counts, so a boat fills before it leaves.)
             local claimer = isWatercraft and claims[seatKey(id, 0)]
             if (driver and driver ~= bot.player and driver.teamId == team)
@@ -2957,6 +2959,27 @@ local function ride(bot, deltaTime, alive)
     if unloads[d.vehicleId] then
         bot.avoidVehicleId = d.vehicleId -- (not back into the beached boat)
         bot.boatLandedAt = Clock.now
+    end
+    -- Frontline halftrack mobile-spawn passengers dismount cleanly once parked near the objective rather than idling.
+    local isHalftrack = (d.typeName or ""):lower():find("halftrack", 1, true) ~= nil
+    if not why and v and valid and isHalftrack and d.seat >= 1 then
+        local speedSq = (v.velocityX or 0) ^ 2 + (v.velocityZ or 0) ^ 2
+        if speedSq < 2.25 then
+            d.parkedTime = (d.parkedTime or 0.0) + deltaTime
+        else
+            d.parkedTime = 0.0
+        end
+        local nearGoal = d.goal ~= nil and flat(v.position, d.goal) < 120.0
+        local hasTarget = bot.tankGun ~= nil and bot.tankGun.target ~= nil
+        if not driver then
+            if d.seat >= 2 and d.parkedTime >= 1.6 then
+                why = "dismounted from parked mobile-spawn halftrack"
+            elseif d.fromVehicleSpawn and d.parkedTime >= 3.2 and not hasTarget then
+                why = "dismounted from parked mobile-spawn halftrack"
+            end
+        elseif d.seat >= 2 and nearGoal and d.parkedTime >= 2.2 and not hasTarget then
+            why = "halftrack passenger dismounting at frontline"
+        end
     end
     -- The driver's seat empty for 2 s: take the wheel - unless the driver just left it stuck (the last 60 s) or the seat
     -- is refused; then out too.

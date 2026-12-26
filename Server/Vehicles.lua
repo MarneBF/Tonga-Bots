@@ -166,10 +166,11 @@ local function refresh(deltaTime)
                     break
                 end
             end
+            local old = byId[id]
+            local lastTeam = crewTeam ~= 0 and crewTeam or (old and old.lastTeam or 0)
             local entry = { id = id, entity = vehicle, position = position, forward = transform.forward, armour = false,
                 groundHull = false, airplane = false, health = vehicle.health, maxHealth = vehicle.maxHealth,
-                crewTeam = crewTeam, velocityX = 0.0, velocityZ = 0.0, at = now }
-            local old = byId[id]
+                crewTeam = crewTeam, lastTeam = lastTeam, velocityX = 0.0, velocityZ = 0.0, at = now }
             if old then
                 local dt = now - old.at
                 if dt > 1e-3 then
