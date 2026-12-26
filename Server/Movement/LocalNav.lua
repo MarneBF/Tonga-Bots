@@ -33,10 +33,10 @@ local WAYPOINT_BYPASS_CHECK_TTL = 0.5 -- s cooldown between NavMesh:CanGoStraigh
 local TEAM_CACHE_TTL = 0.20     -- refresh team positions at 5 Hz across all bots on that team
 local TRAFFIC_DIST = 2.10       -- friendly ahead within this range counts as body-block traffic, not a solid wall
 local TRAFFIC_COS = 0.42        -- ~65 deg half-cone ahead
-local ORCA_RADIUS = 2.45        -- lateral yield radius in open corridors & streets
+local ORCA_RADIUS = 3.60        -- lateral yield radius in open corridors & streets (reduces friendly clumping)
 local ORCA_DOOR_RADIUS = 1.90   -- early approach lane-selection radius near doorways & narrow chutes
 local ORCA_DOOR_PUSH = 0.30     -- gentle lateral push near doorways so bots don't clip frames
-local ORCA_OPEN_PUSH = 0.82     -- decisive shoulder-passing push in tunnels & streets
+local ORCA_OPEN_PUSH = 1.05     -- decisive shoulder-passing push in tunnels & streets
 local DOOR_GUIDE_RANGE = 3.05   -- approach distance where doorway centerline alignment engages
 local DOOR_STANDOFF = 1.38      -- alignment point distance along the door's normal (m)
 local DOOR_ENTRY_LAT = 0.32     -- lateral offset threshold for two-stage doorway entry alignment
@@ -1458,6 +1458,10 @@ function LocalNav.TryReuseSquadPath(bot, feet, goal)
     local team = player.teamId
     local squad = player.squadId
     if not team or not squad or squad == 0 then
+        return nil
+    end
+    -- Avoid single-file squad conga lines when teammates are already clustered along this corridor.
+    if LocalNav.CrowdHeat(team, feet.x, feet.z, 10.0, player.id) >= 1.15 then
         return nil
     end
     local key = tostring(team) .. ":" .. tostring(squad)
