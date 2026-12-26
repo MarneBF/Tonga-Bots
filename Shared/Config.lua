@@ -93,6 +93,10 @@ local Config = {
     -- Have a bot build a fortification every 30 s and log the result.
     BuildTest = false,
 
+    -- What bots build: "limited" (only supply / repair stations, bridges and gun emplacements: machine-gun nests,
+    -- anti-aircraft and anti-tank guns) or "all" (also sandbags, foxholes and the other fortifications).
+    BotBuilds = "all",
+
     -- Have an enemy bot fire at a supply / repair station every 60 s and log the result.
     StationRaidTest = false,
 

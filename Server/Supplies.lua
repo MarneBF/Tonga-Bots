@@ -15,7 +15,7 @@ local Weapon = require('Combat/Weapon')
 local Supplies = {}
 
 local SUPPLY_SLOT = 2
-local DURATIONS = { pouch = 1.8, crate = 2.0, ownPouch = 0.8 }
+local DURATIONS = { pouch = 2.10, crate = 2.25, ownPouch = 0.75 }
 local MED_POUCH_RANGE = 14.0
 local AMMO_POUCH_RANGE = 12.0
 local HUMAN_SQUAD_PRIORITY_M = 10.0 -- (a human squadmate counts this much nearer when a pouch receiver is picked)
@@ -44,6 +44,7 @@ function Supplies.Reset(bot)
         fired = false,
         firedAt = 0.0,
         pressedGadget = false,
+        nextGadgetPulse = 0.0,
         firedCrate = false,
         switchedBack = false,
         supplyCooldown = 0.0,   -- pouches
@@ -94,7 +95,8 @@ end
 local function start(bot, action, point, what)
     local s = bot.supplies
     s.action, s.timer, s.point, s.fired = action, DURATIONS[action], point, false
-    s.pressedGadget, s.firedCrate, s.switchedBack = false, false, false
+    s.firedAt = 0.0
+    s.pressedGadget, s.nextGadgetPulse, s.firedCrate, s.switchedBack = false, 0.0, false, false
     Stats.Add("gear_" .. action)
     Log.Limited("gear", string.format("%s %s", bot.name, what))
 end
@@ -206,7 +208,7 @@ local function watchNearby(bot, alive, feet)
 end
 
 -- The action in progress: view, gadget, fire, back to the gun. True while it runs.
-local function act(bot, me, alive, deltaTime)
+local function act(bot, soldier, me, alive, deltaTime)
     local s = bot.supplies
     s.timer -= deltaTime
     local elapsed = DURATIONS[s.action] - s.timer
@@ -235,42 +237,76 @@ local function act(bot, me, alive, deltaTime)
         steer.viewPitch += math.clamp(pitch - steer.viewPitch, -step, step)
     end
     bot.move.forward, bot.move.sprint = 0, false
+    action.zoom = false
+
     if s.action == "ownPouch" then
         if not s.pressedGadget or elapsed < 0.15 then
             action.medPouch = true
             s.pressedGadget = true
         end
-    else
-        if not s.pressedGadget or elapsed < 0.15 then
-            action.gadget1 = true
-            s.pressedGadget = true
+        if s.timer <= 0 then
+            s.action, s.targetId = nil, nil
         end
-        if s.action == "crate" then
-            if elapsed > 0.7 and (not s.firedCrate or elapsed < 0.85) then
-                action.fire = true
-                if not s.fired then
-                    s.fired = true
-                    s.firedCrate = true
-                    s.countBefore = Weapon.SlotRounds(bot.player.soldier, SUPPLY_SLOT)
-                    s.crateCheckAt = Clock.now + 1.5
-                end
+        return true
+    end
+
+    local weapons = soldier and soldier.isValid and soldier.weaponsComponent or nil
+    local curWeapon = weapons and weapons.currentWeapon or nil
+    local curSlot = weapons and weapons.currentWeaponSlot or -1
+    local curState = curWeapon and curWeapon.weaponState or -1
+    -- Confirm the slot-2 supply gadget is actually equipped and finished deploying (never fire slot 0/1!).
+    local gadgetReady = (curSlot == SUPPLY_SLOT) and (curState ~= 0) and (curState ~= 1)
+
+    if not s.fired then
+        if curSlot ~= SUPPLY_SLOT then
+            -- Re-pulse gadget1 if sprint/reload swallowed the initial press; abort cleanly if slot 2 cannot be equipped.
+            if elapsed > 1.15 then
+                Stats.Add("gearEquipTimeouts")
+                s.supplyCooldown = math.max(s.supplyCooldown, 6.0)
+                s.action, s.targetId = nil, nil
+                return false
             end
-        else
-            -- Once, as soon as it faces the receiver within ~8 degrees, 0.6-1.4 s in (the gadget is in hand by then).
-            if not s.fired and elapsed > 0.6 and elapsed < 1.4 and facing > 0.99 then
+            if elapsed >= (s.nextGadgetPulse or 0.0) then
+                action.gadget1 = true
+                s.pressedGadget = true
+                s.nextGadgetPulse = elapsed + 0.25
+            end
+        elseif gadgetReady then
+            if s.action == "crate" then
+                s.fired, s.firedAt = true, elapsed
+                s.firedCrate = true
+                s.countBefore = Weapon.SlotRounds(soldier, SUPPLY_SLOT)
+                s.crateCheckAt = Clock.now + 1.5
+            elseif facing > 0.985 or elapsed > 1.35 then
                 s.fired, s.firedAt = true, elapsed
                 if s.verify then
                     s.verify.fired = true
                 end
             end
-            action.fire = s.fired and elapsed - s.firedAt < 0.12
-        end
-        if elapsed > 1.5 and (not s.switchedBack or elapsed < 1.65) then
-            action.selectWeapon = bot.combat.onSidearm and 2 or 1
-            s.switchedBack = true
         end
     end
+
+    if s.fired then
+        local sinceFire = elapsed - s.firedAt
+        action.fire = sinceFire < 0.15
+        -- Once the throw/drop impulse has registered (~0.28 s), switch cleanly back to primary/sidearm.
+        if sinceFire >= 0.28 and (not s.switchedBack or sinceFire < 0.43) then
+            action.selectWeapon = bot.combat.onSidearm and 2 or 1
+            s.switchedBack = true
+            if bot.combat then
+                bot.combat.primaryCheckTimer = 0.20
+            end
+        end
+        if sinceFire >= 0.45 then
+            s.action, s.targetId = nil, nil
+            return true
+        end
+    end
+
     if s.timer <= 0 then
+        if curSlot == SUPPLY_SLOT then
+            action.selectWeapon = bot.combat.onSidearm and 2 or 1
+        end
         s.action, s.targetId = nil, nil
     end
     return true
@@ -366,7 +402,7 @@ function Supplies.Update(bot, soldier, transform, alive, fighting, deltaTime)
             bot.action.selectWeapon = combat.onSidearm and 2 or 1
             return false
         end
-        return act(bot, me, alive, deltaTime)
+        return act(bot, soldier, me, alive, deltaTime)
     end
     -- (No new action once a revive has started or while holding an objective interact.)
     if (bot.revive and bot.revive.started) or isHoldingInteract(bot) then
@@ -384,7 +420,7 @@ function Supplies.Update(bot, soldier, transform, alive, fighting, deltaTime)
     if not fighting and myHealth < 0.5 and s.ownPouchCooldown <= 0 then
         s.ownPouchCooldown = 25
         start(bot, "ownPouch", feet, string.format("healing itself with its own pouch (%.0f%% health)", myHealth * 100))
-        return act(bot, me, alive, deltaTime)
+        return act(bot, soldier, me, alive, deltaTime)
     end
     -- Smoke cover next: Supplies.Smoke (set by Combat; true when it started a throw or a launch).
     if Supplies.Smoke and Supplies.Smoke(bot, soldier, me, deltaTime) then
@@ -416,7 +452,12 @@ function Supplies.Update(bot, soldier, transform, alive, fighting, deltaTime)
         s.crateCooldown = 30 + math.random() * 10
         start(bot, "crate", ahead, string.format("placing an ammo crate - own ammo low (%d of %d rounds, %d crate(s))",
             combat.primaryRounds, combat.primaryRoundsMax, charges))
-        return act(bot, me, alive, deltaTime)
+        return act(bot, soldier, me, alive, deltaTime)
+    end
+    -- Do not interrupt an active primary reload for routine teammate pouches/crates (Frostbite blocks gadget1 mid-reload).
+    local live = Weapon.Live(soldier)
+    if live and live.reloading and not combat.lowAmmo then
+        return false
     end
     if fighting or not available or (combat.suppression > 0.4 and not combat.lowAmmo) then
         return false
@@ -431,7 +472,7 @@ function Supplies.Update(bot, soldier, transform, alive, fighting, deltaTime)
         end
         start(bot, "pouch", feet + vector.create(fwdX * 2, me.eyeHeight + 12, fwdZ * 2),
             ammo and "throwing its ammo pouch up (self-supply)" or "throwing its med pouch up (self-heal)")
-        return act(bot, me, alive, deltaTime)
+        return act(bot, soldier, me, alive, deltaTime)
     end
 
     -- Teammates around: who needs a pouch (in sight), and how many are close for a crate.
@@ -486,18 +527,19 @@ function Supplies.Update(bot, soldier, transform, alive, fighting, deltaTime)
         start(bot, "pouch", nearest.position + vector.create(0, 0.8, 0), string.format("throwing %s pouch to %s, %.0f m away",
             ammo and "an ammo" or "a med", nearest.player.name,
             math.sqrt((nearest.position.x - feet.x) ^ 2 + (nearest.position.z - feet.z) ^ 2)))
-        return act(bot, me, alive, deltaTime)
+        return act(bot, soldier, me, alive, deltaTime)
     end
     if kind == "ammoCrate" and s.crateCooldown <= 0 and lowTeammate then
         s.crateCooldown = 30 + math.random() * 10
         start(bot, "crate", ahead, string.format("placing an ammo crate for %s (%d teammate(s) within 12 m)",
             lowTeammate.player.name, close))
-        return act(bot, me, alive, deltaTime)
+        return act(bot, soldier, me, alive, deltaTime)
     end
-    if (kind == "medCrate" or kind == "ammoCrate") and s.crateCooldown <= 0 and close >= 2 and (kind == "ammoCrate" or someoneHurt) then
+    if (kind == "medCrate" or kind == "ammoCrate") and s.crateCooldown <= 0
+        and close >= 2 and (kind == "ammoCrate" or someoneHurt) then
         s.crateCooldown = 60 + math.random() * 30
         start(bot, "crate", ahead, string.format("placing %s crate (%d teammate(s) within 12 m)", medic and "a med" or "an ammo", close))
-        return act(bot, me, alive, deltaTime)
+        return act(bot, soldier, me, alive, deltaTime)
     end
     return false
 end

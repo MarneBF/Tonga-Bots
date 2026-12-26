@@ -1,6 +1,7 @@
 -- Fortifications round held flags (flag modes): every REFRESH s each unbuilt supply / repair station, then other
 -- fortifications, gets the team's nearest free bot, up to TEAM_JOBS at once. The building itself is Build.Step.
 
+local Config = require('../../Shared/Config')
 local Clock = require('../Clock')
 local Log = require('../Log')
 local Stats = require('../Stats')
@@ -63,11 +64,14 @@ local released = {}   -- player id -> { station uniqueId -> until } (JOB_TIMEOUT
 local releasedSpots = {} -- player id -> { "flagKey:category" -> until } (bars unreachable multi-piece spots)
 local refreshTimer, scanTimer, wireMarkTimer = 0.0, 0.0, 0.0
 local surveyed = false
+local buildKinds = {} -- (Config.BotBuilds "limited") "kind category" -> pieces, told once a level
+local buildKindsTold = false
 
 function Fortify.Reset()
     stations, wirePieces, jobs, progress, released, releasedSpots = {}, {}, {}, {}, {}, {}
     refreshTimer, scanTimer, wireMarkTimer = 0.0, 0.0, 0.0
     surveyed = false
+    buildKinds, buildKindsTold = {}, false
     Build.Reset()
 end
 
@@ -158,8 +162,19 @@ local function scan()
                 and piece.reconstructionType == 1 and EMPLACEMENT_CATEGORIES[category] == true
             local isFort = not isStation and not isWire and not isEmplacement and not FORT_SKIP[category]
                 and (piece.maxHealth or 0) < FORT_MAX_HEALTH
+            -- Config.BotBuilds "limited": supply / repair stations, bridges and gun emplacements only (machine guns,
+            -- anti-aircraft, anti-tank).
+            local isBridge = false
+            if Config.BotBuilds ~= "all" then
+                isBridge = not isStation and not isWire and not isEmplacement and Build.IsBridge(category, d)
+                local kind = isStation and "station" or isEmplacement and "emplacement" or isBridge and "bridge" or isFort and "skipped" or nil
+                if kind then
+                    buildKinds[kind .. " " .. (category ~= "" and category or "?")] = (buildKinds[kind .. " " .. (category ~= "" and category or "?")] or 0) + 1
+                end
+                isFort = isBridge
+            end
             if isStation or isEmplacement or isFort then
-                local nearest, nearestDistance = nil, (isStation and STATION_RANGE) or (isEmplacement and EMPLACEMENT_RANGE) or FORT_RANGE
+                local nearest, nearestDistance = nil, (isStation and STATION_RANGE) or ((isEmplacement or isBridge) and EMPLACEMENT_RANGE) or FORT_RANGE
                 for _, p in ipairs(points) do
                     local distance = flat(transform.trans, p.position)
                     if distance <= nearestDistance then
@@ -187,6 +202,15 @@ local function scan()
         entity = iterator:Next()
     end
     wirePieces = wires
+    if not buildKindsTold and next(buildKinds) then
+        buildKindsTold = true
+        local parts = {}
+        for kind, n in pairs(buildKinds) do
+            table.insert(parts, kind .. " x" .. n)
+        end
+        table.sort(parts)
+        Log.Notice("bot builds (limited): " .. table.concat(parts, ", "):sub(1, 1500))
+    end
     table.sort(list, function(a, b)
         local pa = Build.SUPPLY_PRIORITY[a.category] or (a.emplacement and EMPLACEMENT_PRIORITY or 99)
         local pb = Build.SUPPLY_PRIORITY[b.category] or (b.emplacement and EMPLACEMENT_PRIORITY or 99)
