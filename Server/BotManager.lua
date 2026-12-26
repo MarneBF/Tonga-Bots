@@ -72,6 +72,36 @@ local function humanPositions()
     return list
 end
 
+-- Downed bleedout context: nearest living friendly human, close enemy over body (<= 16 m),
+-- and whether any living friendly teammate is nearby (<= 32 m).
+local function downedContext(teamId, pos, aliveList)
+    local humanDistSq = math.huge
+    local enemyClose = false
+    local allyNearby = false
+    if not pos or not aliveList then
+        return humanDistSq, enemyClose, allyNearby
+    end
+    for _, e in ipairs(aliveList) do
+        local p = e.feet
+        if p then
+            local dx = p.x - pos.x
+            local dz = p.z - pos.z
+            local dSq = dx * dx + dz * dz
+            if e.team == teamId then
+                if dSq <= 1024.0 then
+                    allyNearby = true
+                end
+                if e.player and e.player.isValid and e.player.onlineId ~= 0 and dSq < humanDistSq then
+                    humanDistSq = dSq
+                end
+            elseif dSq <= 256.0 then
+                enemyClose = true
+            end
+        end
+    end
+    return humanDistSq, enemyClose, allyNearby
+end
+
 -- More than 150 m (flat) from every human in `humans` (true with none: nobody to see it).
 local function farFromHumans(at, humans)
     for _, human in ipairs(humans) do
@@ -1004,6 +1034,9 @@ function BotManager.OnEngineUpdate(deltaTime)
             end
             bot.downTime = 0.0
             bot.heldForReviver = false
+            bot.downCheckAt = nil
+            bot.smartGiveUp = nil
+            bot.skipBias = nil
             bot:Update(thinkDelta, soldier, alive)
             bot.calm = bot:IsCalm()
         elseif body then
@@ -1013,8 +1046,11 @@ function BotManager.OnEngineUpdate(deltaTime)
             -- reviver is on its way.
             bot.downTime += bot.thinkTime
             bot.thinkTime = 0.0
+            local tf = body.worldTransform
             if not bot.wasDown then
-                local tf = body.worldTransform
+                bot.skipBias = math.random()
+                bot.downCheckAt = 0.0
+                bot.smartGiveUp = nil
                 if tf and tf.trans then
                     LocalNav.NoteDangerSpot(bot.player.teamId, tf.trans, 1.0)
                 end
@@ -1023,19 +1059,42 @@ function BotManager.OnEngineUpdate(deltaTime)
             -- (Final Stand: no respawn, so a downed bot never gives up; the game's own man-down time ends it.)
             local giveUpAfter = GameMode.IsFinalStand() and math.huge or Config.GiveUpSeconds
             -- (Airborne's defenders wait longer: they gave up far more often, leaving the guns unguarded.)
+            local fixedModeHold = GameMode.IsFinalStand() or (GameMode.IsAirborne() and bot.player.teamId ~= Mcoms.Teams())
             if GameMode.IsAirborne() and bot.player.teamId ~= Mcoms.Teams() then
                 giveUpAfter = AIRBORNE_DEFENDER_GIVE_UP
             end
+            -- Human-aware bleedout rhythm: always hold when a living friendly human is within 38 m (+10 s inside 18 m
+            -- so players never lose a revive right as they arrive), while skipping early (6.5-12 s) when no reviver is
+            -- coming and either enemies swarm the body or no ally is nearby, keeping frontline density active.
+            if not fixedModeHold and Clock.now >= (bot.downCheckAt or 0.0) then
+                bot.downCheckAt = Clock.now + 1.0
+                local humanDistSq, enemyClose, allyNearby = downedContext(bot.player.teamId, tf and tf.trans, alive or lastAlive)
+                if humanDistSq <= 324.0 then
+                    bot.smartGiveUp = giveUpAfter + 10.0
+                elseif humanDistSq <= 1444.0 then
+                    bot.smartGiveUp = giveUpAfter
+                elseif enemyClose then
+                    bot.smartGiveUp = math.min(giveUpAfter, 6.5 + (bot.skipBias or 0.5) * 3.0)
+                elseif not allyNearby then
+                    bot.smartGiveUp = math.min(giveUpAfter, 8.5 + (bot.skipBias or 0.5) * 3.5)
+                else
+                    bot.smartGiveUp = giveUpAfter
+                end
+            end
+            local limit = bot.smartGiveUp or giveUpAfter
             local waiting = Revive.IsIncoming(bot.player) and bot.downTime < giveUpAfter + 25
-            if bot.downTime >= giveUpAfter and waiting and not bot.heldForReviver then
+            if bot.downTime >= limit and waiting and not bot.heldForReviver then
                 bot.heldForReviver = true
                 Stats.Add("giveUpHeldForReviver")
                 Stats.Add("giveUpHeldTeam" .. tostring(bot.player.teamId))
             end
-            if bot.downTime >= giveUpAfter and not waiting then
+            if bot.downTime >= limit and not waiting then
                 local waited = bot.downTime
                 bot.heldForReviver = false
                 bot.downTime = 0.0
+                bot.downCheckAt = nil
+                bot.smartGiveUp = nil
+                bot.skipBias = nil
                 local gaveUp = body:GiveUp()
                 Stats.Add(gaveUp and "gaveUp" or "giveUpNotDowned")
                 if gaveUp then
@@ -1048,6 +1107,9 @@ function BotManager.OnEngineUpdate(deltaTime)
             releaseIfNeeded(bot)
             bot.downTime = 0.0
             bot.wasDown = false
+            bot.downCheckAt = nil
+            bot.smartGiveUp = nil
+            bot.skipBias = nil
             local elapsed = bot.thinkTime
             bot.deadTime += elapsed
             bot.thinkTime = 0.0
