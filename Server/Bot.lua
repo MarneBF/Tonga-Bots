@@ -35,12 +35,57 @@ local KILL_GUARD_TIME = 0.5
 local SWIM_IDLE_INPUT = 0.1 -- maximum combined forward and strafe input for a swim exit from rest
 Bot.__index = Bot
 
+-- Persistent per-bot audio & network latency profile rolled once per bot so rear-flank awareness feels human:
+--   * "headset" (~35%): directional audio picks up close footsteps & rear gunfire and turns briskly.
+--   * "stereo"  (~25%): basic stereo with moderate reaction delay and wider directional error.
+--   * "speaker" (~40%): desktop/TV speaker players virtually deaf to rear footsteps/shots, relying on
+--                       the on-screen red damage direction arc to turn slowly and visually search.
+local function rollAudioProfile()
+    local pingSec = 0.045 + math.random() * 0.021 -- ~45-66 ms realistic broadband latency
+    local r = math.random()
+    if r < 0.35 then
+        return {
+            gear = "headset",
+            pingSec = pingSec,
+            rearStepRange = 8.2,
+            rearStealthRange = 3.3,
+            rearGunRange = 28.0,
+            rearHitDelay = 0.24 + math.random() * 0.20,
+            rearAngleErr = 0.28,
+            rearTurnMult = 0.88 + math.random() * 0.17,
+        }
+    elseif r < 0.60 then
+        return {
+            gear = "stereo",
+            pingSec = pingSec,
+            rearStepRange = 5.2,
+            rearStealthRange = 2.2,
+            rearGunRange = 17.0,
+            rearHitDelay = 0.45 + math.random() * 0.27,
+            rearAngleErr = 0.54,
+            rearTurnMult = 0.68 + math.random() * 0.12,
+        }
+    else
+        return {
+            gear = "speaker",
+            pingSec = pingSec,
+            rearStepRange = 2.2,
+            rearStealthRange = 1.2,
+            rearGunRange = 10.0,
+            rearHitDelay = 0.65 + math.random() * 0.43,
+            rearAngleErr = 0.88,
+            rearTurnMult = 0.44 + math.random() * 0.14,
+        }
+    end
+end
+
 -- A bot around player, a player made with PlayerManager:CreatePlayer.
 function Bot.new(player)
     local self = setmetatable({}, Bot)
     self.player = player
     self.id = player.id
     self.name = player.name
+    self.audio = rollAudioProfile()
     self.input = EntryInput()
     self.input.flags = EntryInputFlags.AuthoritativeAiming
     player.input = self.input

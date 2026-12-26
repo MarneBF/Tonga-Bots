@@ -422,19 +422,15 @@ function Grenades.TrySmoke(bot, soldier, combat, me)
     return true
 end
 
--- Attack trigger with no enemy in sight: hit in the last second by an unseen attacker 10-32 m away, 1.5 chances a second
--- (thrown toward it, ~2 m off).
+-- Attack trigger with no enemy in sight: throws toward `combat.lastSeen` once not still turning to locate a rear hit.
 function Grenades.Consider(bot, soldier, combat, me, alive, deltaTime)
-    if combat.attackerTimer > 4.0 and combat.attackerId then
-        local attacker = Perception.Find(alive, combat.attackerId)
-        if attacker and not attacker.inVehicle then
-            local p = attacker.position
-            local d = math.sqrt((p.x - me.feet.x) ^ 2 + (p.z - me.feet.z) ^ 2)
-            if d > 10 and d < 32 and math.random() < 1.5 * deltaTime then
-                local point = vector.create(p.x + Aiming.Normal(2.0), p.y, p.z + Aiming.Normal(2.0))
-                if tryAttack(bot, soldier, point, "unseen attacker in cover", alive) then
-                    return true
-                end
+    if combat.attackerTimer > 4.0 and combat.lastSeen and not (combat.rearSearchUntil and Clock.now < combat.rearSearchUntil) then
+        local p = combat.lastSeen
+        local d = math.sqrt((p.x - me.feet.x) ^ 2 + (p.z - me.feet.z) ^ 2)
+        if d > 10 and d < 32 and math.random() < 1.5 * deltaTime then
+            local point = vector.create(p.x + Aiming.Normal(2.0), p.y, p.z + Aiming.Normal(2.0))
+            if tryAttack(bot, soldier, point, "unseen attacker in cover", alive) then
+                return true
             end
         end
     end

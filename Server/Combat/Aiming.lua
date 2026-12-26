@@ -1,6 +1,7 @@
 -- Aims the view at an enemy: lead from its measured velocity, hold-over for bullet drop from the gun's own ballistics,
 -- a small human aim error that drifts to each new draw, and a damped closed-loop turn on the body's real forward.
 
+local Clock = require('../Clock')
 local Perception = require('Perception')
 
 local Aiming = {}
@@ -40,7 +41,9 @@ function Aiming.Watch(bot, me, point, deltaTime)
     local ldy = (point.y + Perception.ChestHeight(0)) - (feet.y + me.eyeHeight)
     local facing = (me.fwdX * lx + me.fwdZ * lz) / lh
     local cross = (me.fwdX * lz - me.fwdZ * lx) / lh
-    local step = Aiming.TURN_RATE * deltaTime
+    local combat = bot.combat
+    local rearMult = (combat and (combat.rearSearchUntil or 0.0) > Clock.now) and (combat.rearTurnMult or 0.72) or 1.0
+    local step = Aiming.TURN_RATE * rearMult * deltaTime
     steer.viewYaw = Aiming.Wrap(steer.viewYaw + math.clamp(math.atan2(cross, facing), -step, step))
     steer.viewPitch += math.clamp(Aiming.PITCH_SIGN * math.atan2(ldy, lh) - steer.viewPitch, -step, step)
     return facing, lh
