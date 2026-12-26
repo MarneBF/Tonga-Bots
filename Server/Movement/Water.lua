@@ -263,9 +263,12 @@ local function scanExits(feet, state, gdx, gdz, distances, minForwardDot, team)
                             or Water.IsWaterAt(x + dx * 0.9, landY, z + dz * 0.9) then
                             Stats.Add("swimExitsOffMesh")
                         else
-                            -- A reachable ramp in this sweep takes priority over a short swim to a high wall.
+                            -- A reachable ramp in this sweep takes priority over a short swim to a high wall. Genuinely dry
+                            -- ground beats a wet edge, and the goal's direction across channels weighs more.
                             local climbPenalty = steep and (rise - EXIT_STEEP_RISE) * 20.0 or 0.0
-                            local score = distance - 3.0 * forwardDot + climbPenalty
+                            local spotDepth, spotSurface = Water.Depth(x, landY, z)
+                            local dryBonus = (spotSurface == nil or spotDepth <= 0.10) and -4.5 or 0.0
+                            local score = distance - 5.5 * forwardDot + climbPenalty + dryBonus
                             local better = (bestSteep and not steep) or (bestSteep == steep and score < bestScore)
                             if better and (not team or not Game:IsOutsideCombatArea(land, team)) then
                                 best, bestScore, bestSteep = land, score, steep
