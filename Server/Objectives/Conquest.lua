@@ -2,6 +2,7 @@
 -- the threat, or wait at a support spot outside a full flag. Used for Conquest and the sector modes, whose sectors are
 -- flags too.
 
+local Behavior = require('../Behavior')
 local Clock = require('../Clock')
 local Log = require('../Log')
 local Stats = require('../Stats')
@@ -602,6 +603,7 @@ function Conquest.Choose(bot, feet, deltaTime, tick)
     local o = bot.objective
     local flag = o.flag
     local team = bot.player.teamId
+    local profile = Behavior.For(team)
     local points = Points.List()
     if #points == 0 then
         Conquest.ClearFlag(bot, tick)
@@ -610,7 +612,7 @@ function Conquest.Choose(bot, feet, deltaTime, tick)
     local current = Points.Get(flag.key)
     if not o.roleAssigned then
         o.roleAssigned = true
-        o.defenderRole = math.random() < 0.2
+        o.defenderRole = math.random() < math.clamp(0.2 + profile.guardDelta, 0, 1)
     end
     local counts = tick.assigned[team]
     flag.timer -= deltaTime
@@ -625,14 +627,15 @@ function Conquest.Choose(bot, feet, deltaTime, tick)
     end
 
     if canDivert(bot, current, feet) then
-        local rescue, rescueDistance = nil, RESCUE_RANGE
+        local reliefLimit = RESCUE_LIMIT + math.round(2 * profile.defense)
+        local rescue, rescueDistance = nil, RESCUE_RANGE * (1 + 0.4 * profile.defense - 0.15 * profile.focus)
         for _, p in ipairs(points) do
             if Points.Threatened(p, team) then
                 local d = flat(p.position, feet)
                 local nearby = d <= NEAR_RESCUE_RANGE
-                if d < rescueDistance and (nearby or ((counts and counts[p.key]) or 0) < RESCUE_LIMIT)
+                if d < rescueDistance and (nearby or ((counts and counts[p.key]) or 0) < reliefLimit)
                     and not waitingForFloor(bot, p) and tick.alive and Perception.Find(tick.alive, bot.player.id)
-                    and reliefCount(p, tick) < RESCUE_LIMIT
+                    and reliefCount(p, tick) < reliefLimit
                     and (nearby or not tick.localHelp[p.key]) then
                     rescue, rescueDistance = p, d
                 end
@@ -640,12 +643,12 @@ function Conquest.Choose(bot, feet, deltaTime, tick)
         end
         if rescue then
             Stats.Add("flagRescues")
-            if counts and (counts[rescue.key] or 0) >= RESCUE_LIMIT then
+            if counts and (counts[rescue.key] or 0) >= reliefLimit then
                 Stats.Add("flagRescueReplacements")
             end
             Log.Limited("flag rescue", string.format("%s (team %d) -> RESCUE threatened flag %s %.0f m away", bot.name, team, rescue.name, rescueDistance))
             -- (Its own spot in the zone is kept; only the resolved goal is dropped.)
-            flag.timer = RESCUE_TIME
+            flag.timer = RESCUE_TIME * (1 + 0.5 * profile.defense)
             setFlag(bot, rescue, tick, true)
             flag.patrolling = false
             flag.goalFor = nil
@@ -791,7 +794,7 @@ function Conquest.Choose(bot, feet, deltaTime, tick)
             end
         end
     end
-    flag.timer = 4 + math.random() * 2
+    flag.timer = (4 + math.random() * 2) * (1 + 0.5 * profile.focus)
     if chosen and chosen.key ~= flag.key then
         newObjective(flag)
         Stats.Add(Points.Secured(chosen, team) and "defendChoices" or "attackChoices")
@@ -1157,8 +1160,9 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
     end
     -- Map-agnostic online multi-probe flanking (zero pre-baked waypoints): adapts lateral spread automatically to
     -- runtime flag spacing and splits crowded, high-threat, or stuck-choke corridors using the 2D tactical influence grid.
+    local profile = Behavior.For(team)
     local wantFlankCheck = flag.flankFor ~= p.key
-    if not wantFlankCheck and not flag.flankActive and not flag.flankDone and centreDistance > FLANK_LIVE_MIN_DIST
+    if not wantFlankCheck and not flag.flankActive and not flag.flankDone and centreDistance > FLANK_LIVE_MIN_DIST * profile.flankScale
         and Clock.now >= (flag.recheckFlankAt or 0) and LocalNav.CorridorPressure then
         flag.recheckFlankAt = Clock.now + FLANK_RECHECK_PERIOD
         local liveP, _, liveT, liveK = LocalNav.CorridorPressure(team, feet.x, feet.z, p.position.x, p.position.z, bot)
@@ -1176,7 +1180,7 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
         flag.recheckFlankAt = Clock.now + FLANK_RECHECK_PERIOD
         local straightCrowd = 0.0
         local corridorP, corridorK, corridorT = 0.0, 0.0, 0.0
-        if centreDistance > FLANK_SHORT_MIN_DIST then
+        if centreDistance > FLANK_SHORT_MIN_DIST * profile.flankScale then
             if LocalNav.CorridorPressure then
                 local cP, cC, cT, cK = LocalNav.CorridorPressure(team, feet.x, feet.z, p.position.x, p.position.z, bot)
                 corridorP, straightCrowd, corridorT, corridorK = cP, cC, cT, cK
@@ -1189,7 +1193,8 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
         local highPressure = straightCrowd >= FLANK_HIGH_CROWD or corridorP >= FLANK_HIGH_PRESSURE
             or corridorK >= FLANK_HIGH_CHOKE or corridorT >= FLANK_HIGH_THREAT
         local flankProb = highPressure and FLANK_HIGH_PROB or FLANK_BASE_PROB
-        if (centreDistance > FLANK_BASE_MIN_DIST or (highPressure and centreDistance > FLANK_SHORT_MIN_DIST))
+        flankProb += profile.flank * (profile.flank > 0 and (1 - flankProb) or flankProb)
+        if (centreDistance > FLANK_BASE_MIN_DIST * profile.flankScale or (highPressure and centreDistance > FLANK_SHORT_MIN_DIST * profile.flankScale))
             and math.random() < flankProb then
             local onMesh, out, side = LocalNav.PickOnlineFlank(bot, feet, p.position, team, runtimeFlagSpacing(), highPressure)
             if onMesh then

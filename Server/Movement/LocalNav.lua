@@ -12,6 +12,7 @@
 --   7. Context-aware anti-clumping spacing (1.35 m doorways, 2.5 m streets, 3.2 m live fire lines) & zero-prebake
 --      online multi-probe flanking with ephemeral runtime danger/chokepoint avoidance.
 
+local Behavior = require('../Behavior')
 local Clock = require('../Clock')
 local Stats = require('../Stats')
 local Doors = require('Doors')
@@ -474,7 +475,8 @@ function LocalNav.PickOnlineFlank(bot, feet, goalPos, team, avgFlagSpacing, allo
     local dx = goalPos.x - feet.x
     local dz = goalPos.z - feet.z
     local dist = math.sqrt(dx * dx + dz * dz)
-    local minDist = allowShort and 42.0 or 68.0
+    local profile = Behavior.For(team)
+    local minDist = (allowShort and 42.0 or 68.0) * profile.flankScale
     if dist <= minDist then
         return nil
     end
@@ -484,6 +486,7 @@ function LocalNav.PickOnlineFlank(bot, feet, goalPos, team, avgFlagSpacing, allo
     local myId = (bot and bot.player and bot.player.id) or nil
     local side = squadId > 0 and ((squadId % 2 == 0) and 1 or -1) or (math.random() < 0.5 and -1 or 1)
     local latBase = clamp(dist * 0.24 * (0.80 + 0.20 * mapScale), 13.0, 34.0 * mapScale)
+    latBase *= 1 + 0.35 * profile.flank
     local jitter = 0.82 + math.random() * 0.34
     local snapMax = 15.5
     -- Anchor snap query near the lower/reachable floor on multi-story maps so tunnels do not pull flanks onto roofs.
@@ -536,7 +539,7 @@ function LocalNav.PickOnlineFlank(bot, feet, goalPos, team, avgFlagSpacing, allo
                         probe1Heat = heat
                         probe1Crowd = crowd
                     end
-                    local sc = latActual * 0.55 - snapD * 1.15 - heat * 36.0 - crowd * 10.5 - (probe - 1) * 3.0
+                    local sc = latActual * 0.55 - snapD * 1.15 - heat * (36.0 + 16 * profile.flank - 10 * profile.battle) - crowd * 10.5 - (probe - 1) * 3.0
                     if sc > bestScore then
                         bestScore = sc
                         bestMesh, bestOut, bestSide, bestHeat, bestCrowd = onMesh, out, pSide, heat, crowd

@@ -1,6 +1,7 @@
 -- Gives a bot a kit, a random look and a random loadout, and spawns it (SelectUnlockAssets, CreateSoldier +
 -- SpawnSoldierAt). Weapons go through soldier:ApplyCustomization right after the spawn, or the gun has no model.
 
+local Behavior = require('Behavior')
 local Config = require('../Shared/Config')
 local Log = require('Log')
 local Stats = require('Stats')
@@ -440,6 +441,11 @@ local function classesByNeed(player)
             targets = ARMOUR_CLASS_TARGETS
             break
         end
+    end
+    local anti = Behavior.For(player.teamId).antitank
+    if targets == ARMOUR_CLASS_TARGETS and anti ~= 0 then
+        targets = { Assault = 0.50 + anti * 0.18, Medic = 0.22 - anti * 0.06,
+            Support = 0.20 - anti * 0.07, Recon = 0.08 - anti * 0.05 }
     end
     local order = {}
     for _, class in ipairs(CLASSES) do
@@ -1182,7 +1188,7 @@ local function spawnTransform(bot)
             end
         end
     end
-    local baseChance = Config.SquadSpawnChance or 0.0
+    local baseChance = Behavior.For(teamId).spawn
     local beaconTried = false
     if shipBorne and not firstSectorDefender and player.squadId ~= 0 then
         local transform, mate = besideTeammate(player, true, nil, hqs, personalTargets, nil, nil, triedMates, probeBudget)

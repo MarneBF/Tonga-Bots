@@ -1,7 +1,7 @@
 -- One bot: its player, its input and its per-life state. Each tick the brain (combat first, then the order) writes
 -- bot.move, bot.action and the view, and Bot:ApplyInput turns that into the EntryInput the game reads at PreSim.
 
-local Config = require('../Shared/Config')
+local Behavior = require('Behavior')
 local Log = require('Log')
 local Stats = require('Stats')
 local Steering = require('Movement/Steering')
@@ -48,7 +48,8 @@ function Bot.new(player)
     self.deadTime = 0.0     -- seconds since its soldier died (or since it was created without one)
     self.downTime = 0.0     -- seconds its soldier has been downed (man-down), waiting for a revive
     -- What it is told to do: objective (the mode's objectives) / roam / goto (position) / stop.
-    self.order = { kind = Config.DefaultOrder }
+    self.behaviorOrder = Behavior.For(self.player.teamId).order
+    self.order = { kind = self.behaviorOrder }
     self.objective = nil    -- Objectives state (per life; a few draws are kept per bot)
     self:ResetLife()
     return self
@@ -75,7 +76,9 @@ function Bot:ResetLife()
     self.reviveStandWindow = nil
     self.planeGunner = nil
     self.calm = false
-    self.wantsVehicle = math.random() < 0.35 -- (drawn once per life - Movement/Driving.lua)
+    self.vehicleRoll = math.random()
+    self.vehicleChance = Behavior.For(self.player.teamId).vehicleChance
+    self.wantsVehicle = self.vehicleRoll < self.vehicleChance
     self.avoidVehicleId = nil
     self.roamGoal = nil
     self.roamTries = 0
@@ -108,7 +111,8 @@ function Bot:ForgetLevel()
     self.calm = false
     -- (Clear any developer-test overrides so a mid-test map change never leaves a bot locked.)
     self.passive, self.buildTest, self.vehicleTestDrive = nil, nil, nil
-    self.order = { kind = Config.DefaultOrder }
+    self.behaviorOrder = Behavior.For(self.player.teamId).order
+    self.order = { kind = self.behaviorOrder }
     -- (The old map's: its last inside spot, a deploy on a gone spawner, Final Stand / Outpost / squad / plane state.)
     self.bounds, self.tankDeploy, self.finalStand, self.outpostHold, self.squadLead, self.airborne = nil, nil, nil, nil, nil, nil
     self.spawnedOnLevel = nil
@@ -237,6 +241,19 @@ function Bot:Update(deltaTime, soldier, alive)
         self:ApplyInput()
         return
     end
+    local profile = Behavior.For(self.player.teamId)
+    if self.behaviorOrder ~= profile.order then
+        self.behaviorOrder = profile.order
+        if self.order.kind ~= 'goto' then
+            self.order.kind = profile.order
+            self.roamGoal = nil
+            Navigator.Reset(self)
+        end
+    end
+    if self.vehicleChance ~= profile.vehicleChance and not self.player.inVehicle then
+        self.vehicleChance = profile.vehicleChance
+        self.wantsVehicle = self.vehicleRoll < self.vehicleChance
+    end
     local start = Perf.Start()
     local transform = soldier.worldTransform
     -- Clear any infantry melee lock before any vehicle early-return path (Airborne, Flying, Driving/Riding).
@@ -316,7 +333,7 @@ function Bot:Update(deltaTime, soldier, alive)
             if not r then
                 return false
             end
-            if not r.started and (r.position.x - feet.x) ^ 2 + (r.position.z - feet.z) ^ 2 >= REVIVE_UNDER_FIRE_RANGE ^ 2 then
+            if not r.started and (r.position.x - feet.x) ^ 2 + (r.position.z - feet.z) ^ 2 >= (REVIVE_UNDER_FIRE_RANGE * (1 + 0.70 * profile.revive)) ^ 2 then
                 r.stallFighting = (r.stallFighting or 0) + deltaTime -- (fighting, the teammate too far: Revive's stall reason)
                 return false
             end

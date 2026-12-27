@@ -1,6 +1,7 @@
 -- The team director, once a second: which flag each bot goes for, so a team spreads over the flags, guards up to a
 -- third of its bots on held flags, and keeps attackers on a flag while they make progress. Applied via Conquest.Choose.
 
+local Behavior = require('../Behavior')
 local Clock = require('../Clock')
 local Log = require('../Log')
 local Stats = require('../Stats')
@@ -55,6 +56,7 @@ local function trackAttack(unit, point)
 end
 
 local function updateTeam(team, units, objectives, logNow)
+    local profile = Behavior.For(team)
     local nf = #objectives
     local counts, guards = {}, {}
     local hostile = 0
@@ -104,11 +106,11 @@ local function updateTeam(team, units, objectives, logNow)
         end
     end
     local function guardCap(f)
-        local cap = objectives[f].maxCapture
+        local cap = objectives[f].maxCapture + math.round(profile.defense * 2)
         if singleFrontHeld and f == singleFrontHeld then
             return math.max(cap, 8)
         end
-        return contested(f) and math.max(cap, 6) or math.min(cap, 4)
+        return contested(f) and math.max(cap, 6) or math.min(cap, 4 + math.round(profile.defense * 2))
     end
     local n = #units
 
@@ -136,6 +138,7 @@ local function updateTeam(team, units, objectives, logNow)
             local maxAssault = math.max(10, math.min(13, math.ceil(n * 0.52)))
             budget = math.min(n - 1, math.max(budget, n - maxAssault))
         end
+        budget = math.clamp(budget + math.round(profile.guardDelta * n), 0, n - 1)
         for _, u in ipairs(units) do
             local o = u.bot.objective
             local f = indexOf(o.directorKey)
@@ -156,7 +159,7 @@ local function updateTeam(team, units, objectives, logNow)
             local bestUnit, bestFlag, bestScore = nil, nil, math.huge
             for f = 1, nf do
                 if held(f) and guards[f] < guardCap(f) then
-                    local maxGuardDist = (singleFrontHeld and f == singleFrontHeld) and 220 or 150
+                    local maxGuardDist = ((singleFrontHeld and f == singleFrontHeld) and 220 or 150) * (1 + 0.40 * profile.defense)
                     for _, u in ipairs(units) do
                         if not u.used and not u.capture then
                             local d = flat(objectives[f].position, u.position)
@@ -202,7 +205,7 @@ local function updateTeam(team, units, objectives, logNow)
                 local f = indexOf(o.directorKey)
                 if f and o.directorRole == 1 and not held(f) then
                     trackAttack(u, objectives[f])
-                    local progressing = Clock.now - o.directorProgressAt < 45
+                    local progressing = Clock.now - o.directorProgressAt < 45 * (1 + 0.6 * profile.focus)
                     -- (Inside counts too: a staging flag between sectors isn't capturable, so the capture keep above misses it.)
                     local inside = Points.IsInside(objectives[f], u.bot.player)
                     if counts[f] < share and (hostile == 1 or progressing or inside) then
@@ -227,7 +230,7 @@ local function updateTeam(team, units, objectives, logNow)
                     if not held(f) and f ~= previous and not (uncovered and counts[f] > 0) and counts[f] < share then
                         local retake = Points.RecentlyLost(objectives[f], team)
                         local score = flat(objectives[f].position, u.position) + counts[f] * (retake and 700 or 1400)
-                        score -= contested(f) and 350 or 0
+                        score -= contested(f) and 350 * (1 + 0.75 * profile.battle - 0.5 * profile.flank) or 0
                         score -= objectives[f].team == 0 and 250 or 0
                         score -= retake and 600 or 0
                         if score < bestScore then

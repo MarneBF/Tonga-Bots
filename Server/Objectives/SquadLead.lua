@@ -1,6 +1,7 @@
 -- Bots in a human-led squad play with the human: they go for the flag the leader ordered, else the flag the leader is
 -- at, else escort the leader on their own spot round it. Not in plant modes, Outpost or Final Stand.
 
+local Behavior = require('../Behavior')
 local Clock = require('../Clock')
 local Log = require('../Log')
 local Stats = require('../Stats')
@@ -170,7 +171,7 @@ function SquadLead.Think(bot)
         return nil
     end
     local at = leader.soldier.worldTransform.trans
-    local best, bestDistance = nil, LEADER_FLAG_RANGE
+    local best, bestDistance = nil, LEADER_FLAG_RANGE * (1 + 0.45 * Behavior.For(bot.player.teamId).squad)
     for _, p in ipairs(Points.List()) do
         if Points.IsCapturable(p) and not Points.IsBase(p) then
             local d = flat(p.position, at)
@@ -204,11 +205,13 @@ function SquadLead.Think(bot)
     end
     -- Its own spot round the leader, picked again once the leader has moved off it.
     local e = o.escort
-    if not e or flat(e.around, at) > ESCORT_LEASH then
+    local cohesion = Behavior.For(bot.player.teamId).squad
+    if not e or e.cohesion ~= cohesion or flat(e.around, at) > ESCORT_LEASH * (1 - 0.5 * cohesion) then
         local angle = (bot.player.id * 2.39996) % (2 * math.pi)
         local radius = ESCORT_RADIUS[1] + (bot.player.id * 0.618 % 1) * (ESCORT_RADIUS[2] - ESCORT_RADIUS[1])
+        radius *= 1 - 0.35 * cohesion
         local spot = vector.create(at.x + math.cos(angle) * radius, at.y, at.z + math.sin(angle) * radius)
-        e = { around = at, spot = NavMesh:Snap(spot) or spot, leader = leader.name }
+        e = { around = at, cohesion = cohesion, spot = NavMesh:Snap(spot) or spot, leader = leader.name }
         o.escort = e
         Stats.Add("squadLeadEscortSpots")
     end
