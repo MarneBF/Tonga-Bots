@@ -160,5 +160,6 @@ end)
 -- `!bots ...` chat commands and the settings saved by them (Commands.lua, Report.lua).
 require('Report').Install(BotManager)
 require('Commands').Install(BotManager)
+require('LauncherBridge').Install(BotManager)
 
 Log.Notice("loaded")

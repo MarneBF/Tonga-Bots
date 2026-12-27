@@ -2,6 +2,7 @@
 -- front of it and peeks over it (waist-high) or side-steps round it (a corner), ducking to reload or when pressed.
 -- Done when pushed 2 m off it or after 15 s.
 
+local Behavior = require('../Behavior')
 local Log = require('../Log')
 local Stats = require('../Stats')
 local Aiming = require('Aiming')
@@ -183,11 +184,12 @@ function Cover.Update(bot, combat, transform, target, aim, health, reloading, ar
     c.cooldown -= deltaTime
     local feet = transform.trans
     local range = aim.distance
-    local pressed = health < 0.6 or combat.suppression > 0.5
+    local care = Behavior.For(bot.player.teamId).cover
+    local pressed = health < 0.6 + 0.25 * care or combat.suppression > 0.5 - 0.25 * care
     -- Hurt, pinned down, or a new fight (combat.engageCover, set by Firing): get behind cover before trading shots.
     if not c.active and not armed and not bot.move.prone and c.cooldown <= 0 and range > 12 and range < 70
         and (pressed or combat.engageCover) then
-        c.cooldown = 4.0
+        c.cooldown = 4.0 - 1.5 * care
         c.forFight = not pressed
         combat.engageCover = false
         Stats.Add("coverSearches")
@@ -205,10 +207,10 @@ function Cover.Update(bot, combat, transform, target, aim, health, reloading, ar
             c.timer, c.stay, c.duck, c.peek = 6.0, 0.0, 0.0, 0.0
         else
             -- Back off slightly longer on open ground with no cover within 8 m to avoid burning rays every 4 s.
-            c.cooldown = 6.5
+            c.cooldown = 6.5 - 1.5 * care
         end
         Log.Limited("cover", string.format("%s %s at %.0f m from its enemy - %s", bot.name,
-            health < 0.6 and string.format("hurt (%d%%)", math.floor(health * 100)) or c.forFight and "new fight" or "pinned down", range,
+            health < 0.6 + 0.25 * care and string.format("hurt (%d%%)", math.floor(health * 100)) or c.forFight and "new fight" or "pinned down", range,
             spot and string.format("taking %s cover %.1f m away", (sideX ~= 0 or sideZ ~= 0) and "corner" or "waist-high",
                 math.sqrt((spot.x - feet.x) ^ 2 + (spot.z - feet.z) ^ 2)) or "no cover within 8 m"))
     end

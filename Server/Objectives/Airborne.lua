@@ -3,6 +3,7 @@
 -- Rush.lua's and Mcoms.lua's; this file adds the planes, the bombs (read from their ID_M_DEFUSE_EXPLOSIVES interaction)
 -- and the rule that only the carrier may plant (the others fetch, escort or press the guns).
 
+local Behavior = require('../Behavior')
 local Clock = require('../Clock')
 local Log = require('../Log')
 local Stats = require('../Stats')
@@ -1451,12 +1452,13 @@ local function defenderMove(bot, transform, deltaTime, alive)
     local id = bot.player.id
     local choice, best, bestCost = threatened[gatherChoice[id] or -1], nil, math.huge
     local choiceGoes = false
+    local gatherScale = 1 + 0.50 * Behavior.For(bot.player.teamId).defense
     for key, t in pairs(threatened) do
         local dt = flat(t.gun.position, feet)
         local urgent = Clock.now < t.urgentUntil
         -- (A bomb lying on its landing spot: only its own guards and those within QUIET_GATHER_RANGE.)
         local goes = key == gun.key
-            or (urgent and (dt <= GATHER_RANGE * 0.5 or rush.split % URGENT_STAY_ONE_IN ~= 0)) or (not urgent and dt <= QUIET_GATHER_RANGE)
+            or (urgent and (dt <= GATHER_RANGE * 0.5 * gatherScale or rush.split % URGENT_STAY_ONE_IN ~= 0)) or (not urgent and dt <= QUIET_GATHER_RANGE * gatherScale)
         if goes and urgent then
             choiceGoes = choiceGoes or t == choice
             local cost = (gatherCounts[key] or 0) + dt / GATHER_BALANCE_M

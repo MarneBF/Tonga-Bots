@@ -3,6 +3,7 @@
 -- Every REFRESH s each team's jobs (defuse, build, upgrade, plant, then fortify) go to its nearest free bots;
 -- the rest guard own towers or push enemy ones.
 
+local Behavior = require('../Behavior')
 local Clock = require('../Clock')
 local Log = require('../Log')
 local Stats = require('../Stats')
@@ -355,17 +356,18 @@ end
 
 -- The team's jobs, by priority.
 local function jobsFor(team)
+    local profile = Behavior.For(team)
     local list = {}
     for _, t in ipairs(towers) do
         if t.owner == team then
             local defuse = usableInteraction(t, "defuse", team)
             if defuse then
-                table.insert(list, { kind = "defuse", tower = t, interaction = defuse, at = defuse.position, slots = DEFENDERS, priority = 1 })
+                table.insert(list, { kind = "defuse", tower = t, interaction = defuse, at = defuse.position, slots = DEFENDERS + math.round(profile.defense * 2), priority = 1 })
             end
         end
         local piece = buildablePiece(t, team)
         if piece then
-            table.insert(list, { kind = "build", tower = t, piece = piece, at = piece.transform.trans, slots = BUILDERS, priority = 2 })
+            table.insert(list, { kind = "build", tower = t, piece = piece, at = piece.transform.trans, slots = BUILDERS + math.round(profile.engineer * 2), priority = 2 })
         end
         -- (Only while the top tier is still locked: the upgrade prompt stays usable after tier 3 stands.)
         local top = t.pieces[#t.pieces]
@@ -598,7 +600,7 @@ local function holdTower(bot)
     for _, t in ipairs(towers) do
         table.insert(t.owner == team and own or t.owner == 0 and unbuilt or enemy, t)
     end
-    local defender = (bot.player.id * 0.6180339) % 1 < DEFEND_SHARE
+    local defender = (bot.player.id * 0.6180339) % 1 < DEFEND_SHARE + Behavior.For(bot.player.teamId).guardDelta
     -- Push where the team's planters go: alone they die short of the tower.
     local planted = plantTargets[team]
     if planted and #planted > 0 then

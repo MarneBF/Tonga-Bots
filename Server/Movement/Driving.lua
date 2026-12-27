@@ -2,6 +2,7 @@
 -- vehicle route to the goal, gun posts, watercraft and swimming ashore from ships, and stuck handling (reverse toward
 -- breadcrumbs, then bail). The guns are Combat/TankGun's.
 
+local Behavior = require('../Behavior')
 local Clock = require('../Clock')
 local Log = require('../Log')
 local Stats = require('../Stats')
@@ -861,6 +862,8 @@ function Driving.Consider(bot, feet, goal)
     end
     bot.driveCheck = 30 -- (about once a second at 30 thinks / s)
     local team = bot.player.teamId
+    local profile = Behavior.For(team)
+    local reach = profile.vehicleReach
     -- Just landed by boat: no watercraft for LANDED_KEEP s (riders in the shallows read as stranded).
     local justLanded = bot.boatLandedAt ~= nil and Clock.now - bot.boatLandedAt < LANDED_KEEP
     -- Left on the ships with no boat: over the side and swim (SWIM_AFTER).
@@ -898,7 +901,7 @@ function Driving.Consider(bot, feet, goal)
     for _, v in ipairs(Vehicles.List()) do
         local id = v.id
         local isWatercraft = watercraftType(v.type)
-        local rideRange = (onShip and isWatercraft) and CLAIM_RANGE or RIDE_RANGE
+        local rideRange = (onShip and isWatercraft) and CLAIM_RANGE or RIDE_RANGE * reach
         local movingFast = isWatercraft and ((v.velocityX or 0) ^ 2 + (v.velocityZ or 0) ^ 2) >= 16.0
         if drivableType(v.type) and id ~= bot.avoidVehicleId and v.entity.isValid and v.entity.acceptsPlayers
             and not movingFast and flat(feet, v.position) <= rideRange and not unloads[id]
@@ -941,7 +944,7 @@ function Driving.Consider(bot, feet, goal)
             if gunPostType(v.type) and (not isAA or aaGunners < AA_MAX_GUNNERS_PER_TEAM)
                 and v.entity.isValid and v.entity.acceptsPlayers and not v.entity:GetPlayerInEntry(0)
                 and not (claims[key] and claims[key] ~= bot) and Clock.now >= (postBarred[id] or 0)
-                and flat(feet, v.position) <= POST_RANGE and flat(flag.position, v.position) <= POST_FLAG_RANGE
+                and flat(feet, v.position) <= POST_RANGE * reach and flat(flag.position, v.position) <= POST_FLAG_RANGE
                 and not Bounds.IsOutside(v.position, team) then
                 claims[key] = bot
                 bot.drive = newTrip(id, v.entity, v.type, 0, nil, "walking")
@@ -963,12 +966,12 @@ function Driving.Consider(bot, feet, goal)
         if TankGun.IsCannonEmplacement(v.type)
             and v.entity.isValid and v.entity.acceptsPlayers and not v.entity:GetPlayerInEntry(0)
             and not (claims[key] and claims[key] ~= bot) and Clock.now >= (postBarred[id] or 0)
-            and flat(feet, v.position) <= POST_RANGE and not Bounds.IsOutside(v.position, team) then
+            and flat(feet, v.position) <= POST_RANGE * reach and not Bounds.IsOutside(v.position, team) then
             local isAA = aaGunPost(v.type)
             if isAA and aaGunners == nil then
                 aaGunners = teamAAGunners(team)
             end
-            if (not isAA or aaGunners < AA_MAX_GUNNERS_PER_TEAM) and enemyArmourNear(v.position, team, TOWABLE_ARMOUR_RANGE) then
+            if (not isAA or aaGunners < AA_MAX_GUNNERS_PER_TEAM) and enemyArmourNear(v.position, team, TOWABLE_ARMOUR_RANGE * (1 + 0.4 * profile.antitank)) then
                 claims[key] = bot
                 bot.drive = newTrip(id, v.entity, v.type, 0, nil, "walking")
                 bot.drive.post = true
@@ -992,7 +995,7 @@ function Driving.Consider(bot, feet, goal)
             local key = seatKey(id, 0)
             if aaGunPost(v.type) and v.entity.isValid and v.entity.acceptsPlayers and not v.entity:GetPlayerInEntry(0)
                 and not (claims[key] and claims[key] ~= bot) and Clock.now >= (postBarred[id] or 0)
-                and flat(feet, v.position) <= AA_POST_RANGE and not Bounds.IsOutside(v.position, team)
+                and flat(feet, v.position) <= AA_POST_RANGE * reach and not Bounds.IsOutside(v.position, team)
                 and enemyPlaneNear(v.position, team, AA_CLAIM_RANGE) then
                 claims[key] = bot
                 bot.drive = newTrip(id, v.entity, v.type, 0, nil, "walking")
@@ -1030,7 +1033,7 @@ function Driving.Consider(bot, feet, goal)
     if not bot.wantsVehicle then
         return false
     end
-    local best, bestD = nil, CLAIM_RANGE
+    local best, bestD = nil, CLAIM_RANGE * reach
     -- Bots on an HQ ship are NOT ashore even when the ship deck has navmesh, so they can board Higgins boats immediately!
     local ashore = nil
     if onShip then
@@ -1044,7 +1047,7 @@ function Driving.Consider(bot, feet, goal)
         end
         -- (CLAIM_RANGE + 15: an amphibian counts 15 m nearer below; the range test saves a native area check per vehicle.)
         if drivableType(v.type) and id ~= bot.avoidVehicleId and v.entity.isValid and v.entity.acceptsPlayers and not wedged(v)
-            and flat(feet, v.position) <= CLAIM_RANGE + 15 and not Bounds.IsOutside(v.position, team)
+            and flat(feet, v.position) <= CLAIM_RANGE * reach + 15 and not Bounds.IsOutside(v.position, team)
             and not unloads[id] and not (boat and ashore ~= false) and not (justLanded and watercraftType(v.type))
             and not (amphibiousType(v.type) and Driving.Walled(v.position)) then
             -- (An amphibian counts 15 m nearer for a bot off the navmesh: it drives on ashore, and a parked one blocks
@@ -1089,7 +1092,7 @@ local function walk(bot, transform, deltaTime)
         -- as it walks. Watercraft on HQ ships allow boarding across the full deck (CLAIM_RANGE + 10 m).
         local driver = d.vehicle:GetPlayerInEntry(0)
         local claimer = d.watercraft and not driver and claims[seatKey(d.vehicleId, 0)]
-        local maxRide = d.watercraft and (CLAIM_RANGE + 10.0) or RIDE_RANGE
+        local maxRide = d.watercraft and (CLAIM_RANGE + 10.0) or RIDE_RANGE * Behavior.For(bot.player.teamId).vehicleReach
         if (not driver and not claimer) or (driver and driver.teamId ~= bot.player.teamId) or distance > maxRide
             or d.vehicle:GetPlayerInEntry(d.seat) then
             release(bot, "the ride in the " .. d.typeName .. " is off")

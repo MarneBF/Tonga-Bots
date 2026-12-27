@@ -272,7 +272,7 @@ function Objectives.Commit(bot, transform, deltaTime, alive)
             if not Airborne.Commit(bot, transform, enemy) then
                 return false
             end
-        elseif not holdingInteract and not Mcoms.NearestArmedOwn(bot.player.teamId, transform.trans, 120) then
+        elseif not holdingInteract and not Mcoms.NearestArmedOwn(bot.player.teamId, transform.trans, Rush.ResponseRange(bot.player.teamId)) then
             return false
         else
             combat.lastSeenTimer = 0
@@ -299,7 +299,7 @@ function Objectives.Commit(bot, transform, deltaTime, alive)
         if not Rush.Commit(bot, transform, enemy) then
             return false
         end
-    elseif not holdingInteract and not Mcoms.NearestArmedOwn(bot.player.teamId, transform.trans, 120) then
+    elseif not holdingInteract and not Mcoms.NearestArmedOwn(bot.player.teamId, transform.trans, Rush.ResponseRange(bot.player.teamId)) then
         return false
     else
         combat.lastSeenTimer = 0 -- (holding interact or an armed own objective within 120 m: nothing is watched)

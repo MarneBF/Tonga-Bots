@@ -1,6 +1,7 @@
 -- The bot list: creates and removes bots (PlayerManager:CreatePlayer / DeletePlayer), respawns dead ones and runs
 -- every living bot's brain each server tick.
 
+local Behavior = require('Behavior')
 local Config = require('../Shared/Config')
 local Clock = require('Clock')
 local Log = require('Log')
@@ -389,7 +390,7 @@ function BotManager.Add(count, teamId)
         assignSquad(bot)
         -- Spawned by the tick loop, not here (64 spawns in one tick stall the server). Logins are staggered and the
         -- respawn timer starts at a random point, so bots don't all land on the same spawn spots.
-        bot.deadTime = math.random() * Config.RespawnDelay - made * loginStagger()
+        bot.deadTime = math.random() * Behavior.For(bot.player.teamId).respawn - made * loginStagger()
         made += 1
     end
     return made, perTeam[1], perTeam[2]
@@ -525,7 +526,7 @@ function BotManager.OnLevelLoaded()
         bot.wasDown = false
         bot.heldForReviver = false
         bot:ForgetLevel()
-        bot.deadTime = math.random() * Config.RespawnDelay - (index - 1) * loginStagger()
+        bot.deadTime = math.random() * Behavior.For(bot.player.teamId).respawn - (index - 1) * loginStagger()
     end
 end
 
@@ -722,6 +723,82 @@ local function removeBot(bot)
     end
 end
 
+-- Manual room controls override only this level's automatic population target.
+local function overrideAutoTarget()
+    local humans = humansByTeam()
+    local planned = {
+        Config.BotsMakeRoomForHumans and humans[1] or 0,
+        Config.BotsMakeRoomForHumans and humans[2] or 0,
+    }
+    for _, bot in ipairs(bots) do
+        if bot:IsValid() and planned[bot.player.teamId] then
+            planned[bot.player.teamId] += 1
+        end
+    end
+    local players = { #PlayerManager:GetPlayersByTeam(1), #PlayerManager:GetPlayersByTeam(2) }
+    for _, queuedTeam in ipairs(addQueue) do
+        local team = queuedTeam or (players[1] <= players[2] and 1 or 2)
+        planned[team] += 1
+        players[team] += 1
+    end
+    teamShare = planned
+    autoBotCount = planned[1] + planned[2]
+    autoBotTimer, autoBotsAdded, autoBotsWaitLogged = nil, true, false
+    roomTimer, roomWait = 0.0, { 0.0, 0.0 }
+    return autoBotCount
+end
+
+function BotManager.QueueManualAdd(count, team)
+    if type(count) ~= "number" or count < 1 or count % 1 ~= 0 or (team ~= nil and team ~= 1 and team ~= 2) then
+        return 0
+    end
+    local current = #bots + #addQueue
+    local accepted = math.max(0, math.min(count, Config.MaxBots - current))
+    if accepted > 0 then
+        BotManager.QueueAdd(accepted, team)
+        overrideAutoTarget()
+    end
+    return accepted
+end
+
+function BotManager.RemoveById(id)
+    for _, bot in ipairs(bots) do
+        if bot:IsValid() and bot.player.id == id then
+            removeBot(bot)
+            overrideAutoTarget()
+            return true
+        end
+    end
+    return false
+end
+
+function BotManager.RemoveCount(count, team)
+    if type(count) ~= "number" or count < 1 or count % 1 ~= 0 or (team ~= 0 and team ~= 1 and team ~= 2) then
+        return 0, 0, 0
+    end
+    local removed, totals, selected = 0, { 0, 0 }, {}
+    local players = { #PlayerManager:GetPlayersByTeam(1), #PlayerManager:GetPlayersByTeam(2) }
+    for _ = 1, count do
+        local chosen
+        local preferred = team ~= 0 and team or (players[1] >= players[2] and 1 or 2)
+        for _, bot in ipairs(bots) do
+            if not selected[bot] and bot:IsValid() and (team == 0 or bot.player.teamId == team) then
+                if not chosen or bot.player.teamId == preferred then chosen = bot end
+                if bot.player.teamId == preferred then break end
+            end
+        end
+        if not chosen then break end
+        local target = chosen.player.teamId
+        selected[chosen] = true
+        removeBot(chosen)
+        removed += 1
+        totals[target] += 1
+        players[target] -= 1
+    end
+    if removed > 0 then overrideAutoTarget() end
+    return removed, totals[1], totals[2]
+end
+
 -- How much leaving now would break off (lower goes first): dead, downed, on foot, squad leader, and last a crew member,
 -- a tank on its way in or a bot holding an MCOM's button.
 local function leaveCost(bot)
@@ -838,7 +915,7 @@ local function releaseIfNeeded(bot)
 end
 
 -- Every PreSim tick: advances the clock, logs TEST SUMMARY, drops bots whose player is gone, respawns dead ones after
--- Config.RespawnDelay and runs the brain of living ones.
+-- Behavior.For(bot.player.teamId).respawn and runs the brain of living ones.
 function BotManager.OnEngineUpdate(deltaTime)
     Clock.Advance(deltaTime)
     if roundOver then
@@ -1021,7 +1098,7 @@ function BotManager.OnEngineUpdate(deltaTime)
             end
             bot.wasDown = true
             -- (Final Stand: no respawn, so a downed bot never gives up; the game's own man-down time ends it.)
-            local giveUpAfter = GameMode.IsFinalStand() and math.huge or Config.GiveUpSeconds
+            local giveUpAfter = GameMode.IsFinalStand() and math.huge or Behavior.For(bot.player.teamId).giveup
             -- (Airborne's defenders wait longer: they gave up far more often, leaving the guns unguarded.)
             if GameMode.IsAirborne() and bot.player.teamId ~= Mcoms.Teams() then
                 giveUpAfter = AIRBORNE_DEFENDER_GIVE_UP
@@ -1079,7 +1156,7 @@ function BotManager.OnEngineUpdate(deltaTime)
                     spawnWork += os.clock() - spawnStart
                     Perf.Stop("spawn", start)
                 end
-            elseif bot.deadTime >= Config.RespawnDelay then
+            elseif bot.deadTime >= Behavior.For(bot.player.teamId).respawn then
                 Stats.Add("spawnsDeferred")
             end
         end
