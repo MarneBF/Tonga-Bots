@@ -28,6 +28,32 @@ local TankDeploys = require('TankDeploys')
 
 local Bot = {}
 
+local function isFirestormMode()
+    local mode = tostring(Game:GetGameMode())
+    return mode == "DakarSquad0" or mode == "DakarDuo0" or mode == "DakarSolo0"
+end
+
+-- Firestorm bots use the Dakar melee slot for the whole life. Keep shared
+-- combat systems from selecting a rifle, launcher, grenade or gadget after
+-- the spawn loadout has been applied.
+local function enforceFirestormMelee(action)
+    if not isFirestormMode() then
+        return
+    end
+    action.fire = false
+    action.zoom = false
+    action.reload = false
+    action.interact = false
+    action.throwGrenade = false
+    action.gadget1 = false
+    action.gadget2 = false
+    action.medPouch = false
+    action.selfRepair = false
+    action.countermeasure = false
+    action.toolbox = false
+    action.selectWeapon = 0
+end
+
 -- Within this many metres (flat) of its assigned downed teammate, a reviver keeps going with an enemy in view.
 local REVIVE_UNDER_FIRE_RANGE = 20.0
 -- Short window to defer thinking when Player:Killed arrives before the engine updates soldier.isAlive / snapshot.
@@ -451,6 +477,7 @@ function Bot:Update(deltaTime, soldier, alive)
     start = Perf.Start()
     Combat.AfterMovement(self, soldier, deltaTime)
     Melee.ApplyInputLock(self, false)
+    enforceFirestormMelee(self.action)
     self:ApplyPose(soldier, deltaTime)
     self:ApplyInput()
     Perf.Stop("inputPose", start)

@@ -7,6 +7,11 @@ local Stats = require('../Stats')
 
 local Weapon = {}
 
+local function isFirestormMode()
+    local mode = tostring(Game:GetGameMode())
+    return mode == "DakarSquad0" or mode == "DakarDuo0" or mode == "DakarSolo0"
+end
+
 -- FireLogicType values (reflected enums read as integers).
 local FIRE_LOGIC_BOLT = 1
 local FIRE_LOGIC_AUTOMATIC = 2

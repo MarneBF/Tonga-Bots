@@ -16,6 +16,11 @@ local BadGoals = require('../Movement/BadGoals')
 
 local Firing = {}
 
+local function isFirestormMode()
+    local mode = tostring(Game:GetGameMode())
+    return mode == "DakarSquad0" or mode == "DakarDuo0" or mode == "DakarSolo0"
+end
+
 local REPORT_SHOTS = 300 -- a "real bullets" hit-rate line every this many shots (cumulative)
 local SEMI_PAUSE_MIN = 0.12 -- s minimum re-aim pause between semi / bolt shots
 local SEMI_PAUSE_SPAN = 0.18 -- s random spread added to semi / bolt re-aim pause
@@ -217,6 +222,20 @@ function Firing.Update(bot, combat, action, soldier, target, aim, live, info, de
         end
     end
 
+    if isFirestormMode() then
+        action.fire = false
+        action.zoom = false
+        action.reload = false
+        action.throwGrenade = false
+        action.gadget1 = false
+        action.gadget2 = false
+        action.medPouch = false
+        action.selectWeapon = 0
+        if onTarget then
+            Melee.TryFirestormAttack(bot, combat, action, soldier, target, aim, live)
+        end
+        return
+    end
     if not onTarget then
         -- Off target: no burst, but closingIn stays (clearing it here made bots stop and start while walking in).
         combat.burstShotsLeft = 0

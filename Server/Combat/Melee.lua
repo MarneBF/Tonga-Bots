@@ -362,6 +362,72 @@ function Melee.TryAttack(bot, combat, action, soldier, target, aim, live)
     return true
 end
 
+-- Firestorm infantry start with the Dakar melee slot and must never fall back
+-- to a rifle or gadget. This path allows the native melee input even when the
+-- current weapon component reports slot 7 or no firearm ammo object.
+function Melee.TryFirestormAttack(bot, combat, action, soldier, target, aim, live)
+    local horiz = aim and (aim.horizontal or aim.distance)
+    if not horiz or horiz > MELEE_RANGE then
+        return false
+    end
+    if combat and (combat.reactionTimer or 0) > 0 then
+        return false
+    end
+    local m = bot.melee
+    if not m then
+        m = Melee.NewState()
+        bot.melee = m
+    end
+    if Clock.now < m.lockUntil or Clock.now < m.cooldownUntil then
+        return false
+    end
+    if not target or target.inVehicle or target.onGunPost then
+        return false
+    end
+    if bot.bounds and bot.bounds.outside then
+        return false
+    end
+    if action.interact or (bot.move and bot.move.prone) or (soldier and (soldier.pose or 0) == POSE_PRONE) then
+        return false
+    end
+    local water = bot.steer and bot.steer.water
+    if water and (water.swimming or (water.swimTime or 0) >= SWIM_CUTOFF_S) then
+        return false
+    end
+    if verticalOffset(soldier, target, aim) > MELEE_MAX_DY or math.abs(aim.yawError or 0) > MELEE_MAX_YAW_ERROR then
+        return false
+    end
+    if m.lastTargetId == target.id and (Clock.now - m.lastAttemptAt) < MELEE_SAME_TARGET_COOLDOWN_S then
+        return false
+    end
+    action.fire = false
+    action.zoom = false
+    action.reload = false
+    action.selectWeapon = 0
+    action.melee = true
+    m.active = true
+    m.lockStartedAt = Clock.now
+    m.lockUntil = Clock.now + MELEE_SWING_LOCK_S
+    m.lockReason = "firestorm"
+    m.targetId = target.id
+    m.lastTargetId = target.id
+    m.lastAttemptAt = Clock.now
+    m.cooldownUntil = Clock.now + MELEE_SWING_LOCK_S + MELEE_RETRY_COOLDOWN_S
+    m.viewYaw = bot.steer and bot.steer.viewYaw or nil
+    m.viewPitch = bot.steer and bot.steer.viewPitch or nil
+    if combat then
+        combat.burstShotsLeft = 0
+        combat.weaponSwitchTimer = math.max(combat.weaponSwitchTimer or 0.0, MELEE_SWING_LOCK_S)
+    end
+    Stats.Add("meleeAttempts")
+    Stats.Add("meleeAttempts_firestorm")
+    Stats.Add("meleeLockStarts")
+    Log.Limited("firestorm melee start", string.format("%s melee at %s (%.1f m, slot %s) - lock %.1f s",
+        bot.name, tostring(target.player and target.player.name), horiz,
+        tostring(live and live.slot), MELEE_SWING_LOCK_S))
+    return true
+end
+
 -- Soldier:Damage hook for melee hit telemetry and lethal takedown animation protection.
 -- Non-lethal hits and unconfirmed unknown-source hits never lock either bot.
 -- Note: on-foot takedowns in Frostbite may carry high instant-kill damage, damageType == 3, or a melee-weapon bullet

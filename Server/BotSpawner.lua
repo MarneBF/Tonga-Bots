@@ -210,6 +210,104 @@ end
 
 local BotSpawner = {}
 
+local FIRESTORM_MELEE_SLOT = 7 -- WeaponSlot_7
+
+-- Firestorm has a separate pre-round hangar. A bot PlayerManager slot is not a
+-- deployed player there, so use a loaded human's live soldier as the deployment
+-- anchor as soon as the human is present in the hangar.
+local function isFirestormMode()
+    local mode = tostring(Game:GetGameMode())
+    return mode == "DakarSquad0" or mode == "DakarDuo0" or mode == "DakarSolo0"
+end
+
+local function firestormDeploymentReady()
+    if not isFirestormMode() then
+        return false
+    end
+    for _, candidate in ipairs(PlayerManager:GetPlayers()) do
+        if candidate.onlineId ~= 0 and (candidate.isSpawnAllowed
+            or (candidate.soldier and candidate.soldier.isAlive)) then
+            return true
+        end
+    end
+    return false
+end
+
+local function firestormPlayerTransform(player)
+    if not isFirestormMode() then
+        return nil
+    end
+    local anchor
+    for _, candidate in ipairs(PlayerManager:GetPlayers()) do
+        if candidate ~= player and candidate.onlineId ~= 0 and candidate.soldier and candidate.soldier.isAlive then
+            anchor = candidate.soldier.worldTransform
+            break
+        end
+    end
+    if not anchor or not anchor.trans then
+        return nil
+    end
+
+    -- Spread bots around the human in deterministic rings. Firestorm's
+    -- hangar is a staging area, so combat-area and navmesh checks used by the
+    -- normal in-round spawns must not reject these positions.
+    local slot = math.max(0, tonumber(player.id) or 0)
+    local ring = math.floor(slot / 8) % 8
+    local index = slot % 8
+    local radius = 3.0 + ring * 2.0
+    local angle = index * 0.785398 + ring * 0.23
+    local at = anchor.trans
+    local position = vector.create(at.x + math.cos(angle) * radius, at.y, at.z + math.sin(angle) * radius)
+    return {
+        right = anchor.right,
+        up = anchor.up,
+        forward = anchor.forward,
+        trans = position,
+    }
+end
+
+function BotSpawner.FirestormDeploymentReady()
+    return firestormDeploymentReady()
+end
+
+-- Firestorm has its own loadout rules. The pre-round kit contains a melee weapon and
+-- empty placeholders for the firearm and gadget slots. Keeping those placeholders
+-- explicit prevents the normal mode's default rifle from leaking into the hangar.
+local function firestormLoadout(kit)
+    local customization = CustomizeSoldierData()
+    customization.activeSlot = WeaponSlot.WeaponSlot_7
+    local parts = kit.WeaponTable and kit.WeaponTable.UnlockParts or {}
+    local summary, names = {}, {}
+    for index, part in ipairs(parts) do
+        local slot = index - 1
+        local melee, empty = {}, {}
+        for _, unlock in ipairs(part.SelectableUnlocks or {}) do
+            if unlock:Is("SoldierWeaponUnlockAsset") then
+                local weapon = SoldierWeaponUnlockAsset(unlock)
+                local name = tostring(weapon.Name)
+                local leaf = name:match("[^/]+$") or ""
+                if not name:find("Z_Obsolete", 1, true) and not name:find("/BF1_", 1, true) then
+                    if slot == 7 and not leaf:find("^No") then
+                        table.insert(melee, weapon)
+                    elseif slot ~= FIRESTORM_MELEE_SLOT and leaf:find("^No") then
+                        table.insert(empty, weapon)
+                    end
+                end
+            end
+        end
+        local pick = slot == 7 and (#melee > 0 and melee[math.random(#melee)] or nil)
+            or (#empty > 0 and empty[1] or nil)
+        if pick then
+            local entry = UnlockWeaponAndSlot()
+            entry.slot, entry.weapon = slot, pick
+            customization.weapons:add(entry)
+            names[slot] = tostring(pick.Name)
+            table.insert(summary, slot .. ":" .. (names[slot]:match("[^/]+$") or "?"))
+        end
+    end
+    return customization, table.concat(summary, " "), names
+end
+
 -- What a spawn spot's rays stop on (Steering's obstacle flags): the world, not soldiers.
 local OBSTACLE_FLAGS = bit32.bor(RayCastFlags.CheckDetailMesh, RayCastFlags.DontCheckWater, RayCastFlags.DontCheckRagdoll,
     RayCastFlags.DontCheckCharacter, RayCastFlags.DontCheckPhantoms)
@@ -244,13 +342,18 @@ function BotSpawner.OnLevelLoaded()
     refusedBeacons = {}
 end
 
--- The loaded kits as { side, class, kit }.
+-- The loaded kits as { side, class, name, kit }.
 local function loadedKits()
     local kits = {}
     for _, entry in ipairs(KIT_NAMES) do
         local container = ResourceManager:SearchForDataContainer(entry.name)
         if container then
-            table.insert(kits, { side = entry.side, class = entry.class, kit = VeniceSoldierCustomizationAsset(container) })
+            table.insert(kits, {
+                side = entry.side,
+                class = entry.class,
+                name = entry.name,
+                kit = VeniceSoldierCustomizationAsset(container)
+            })
         end
     end
     return kits
@@ -470,6 +573,17 @@ function BotSpawner.SelectKit(bot)
         for _, entry in ipairs(kits) do
             if (not class or entry.class == class) and (not side or entry.side == side) then
                 table.insert(variants, entry)
+            end
+        end
+        if isFirestormMode() then
+            local dakar = {}
+            for _, entry in ipairs(variants) do
+                if entry.name:find("_Dakar", 1, true) then
+                    table.insert(dakar, entry)
+                end
+            end
+            if #dakar > 0 then
+                variants = dakar
             end
         end
         while #variants > 0 do
@@ -1291,13 +1405,16 @@ local function spawnTransform(bot)
                     point, result = backupPoint, 0
                 end
             end
-            if result == 0 then
+            if result == 0 and player.soldier then
                 Stats.Add("spawnsOnFlag")
                 if #personalTargets > 0 then
                     Stats.Add("frontlineFlagSpawns")
                 end
                 return nil, "flag " .. point.name .. " (the flag's own spawn point)", true,
                     hasOrderTarget and { orderTarget = true } or nil, personalTargets
+            end
+            if result == 0 then
+                Log.Limited("native flag empty", string.format("%s: native flag spawn returned success but no soldier was attached", bot.name))
             end
             Stats.Add("nativeFlagSpawnRefused")
             Log.Limited("native flag refused", string.format("%s: native flag spawn at %s -> result %d - placing near the flag instead",
@@ -1349,7 +1466,7 @@ local function spawnTransform(bot)
         if result ~= 0 then
             result = nativeSpawn(player, safePoints)
         end
-        if result == 0 then
+        if result == 0 and player.soldier then
             if shipBorne then
                 local boatV, boatSeat = Driving.PickSpawnBoat(teamId)
                 if boatV and boatSeat ~= nil then
@@ -1360,10 +1477,25 @@ local function spawnTransform(bot)
             return nil, teamSpawn and "a team spawner (no capture point)" or "a team spawn point", true,
                 hasOrderTarget and { orderTarget = true } or nil, personalTargets
         end
+        if result == 0 then
+            Log.Limited("native empty", string.format("%s: native spawn returned success but no soldier was attached", bot.name))
+        end
         Stats.Add("nativeSpawnRefused")
         Log.Limited("native refused", string.format("%s: no team spawn point took the spawn (%d point(s), last result %d)",
             bot.name, #points, result))
+        if isFirestormMode() then
+            local transform = firestormPlayerTransform(player)
+            if transform then
+                return transform, "beside a living Firestorm player", false, nil, personalTargets
+            end
+        end
         return nil
+    end
+    if isFirestormMode() then
+        local transform = firestormPlayerTransform(player)
+        if transform then
+            return transform, "beside a living Firestorm player", false, nil, personalTargets
+        end
     end
     Log.Limited("no spawn spots team " .. teamId, string.format("team %d: no usable spawn spot among %d capture point(s): %s", teamId,
         #why, #why > 0 and table.concat(why, "; ") or "none found"))
@@ -1488,7 +1620,12 @@ function BotSpawner.SpawnSteps(bot)
         end
         mark = step("spawnCreate", mark)
     end
-    local loadout, summary, names = randomLoadout(bot.kit, bot.kitClass)
+    local loadout, summary, names
+    if isFirestormMode() then
+        loadout, summary, names = firestormLoadout(bot.kit)
+    else
+        loadout, summary, names = randomLoadout(bot.kit, bot.kitClass)
+    end
     bot.player.soldier:ApplyCustomization(loadout)
     bot.loadoutNames = names
     mark = step("spawnLoadout", mark)
