@@ -296,6 +296,9 @@ end
 -- Evaluates whether a natural point-blank melee strike should trigger this tick.
 -- Returns true if EIAMeleeAttack was pressed and the attacker lock was started.
 function Melee.TryAttack(bot, combat, action, soldier, target, aim, live)
+    if bot.rulesMelee == false then
+        return false
+    end
     local horiz = aim and (aim.horizontal or aim.distance)
     if not horiz or horiz > MELEE_RANGE then
         return false
@@ -366,6 +369,9 @@ end
 -- to a rifle or gadget. This path allows the native melee input even when the
 -- current weapon component reports slot 7 or no firearm ammo object.
 function Melee.TryFirestormAttack(bot, combat, action, soldier, target, aim, live)
+    if bot.rulesMelee == false then
+        return false
+    end
     local horiz = aim and (aim.horizontal or aim.distance)
     if not horiz or horiz > MELEE_RANGE then
         return false

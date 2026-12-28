@@ -97,6 +97,16 @@ The settings you might want to change, with `!bots set` or in `Shared\Config.lua
 Settings changed in chat are saved in `plugins\Tonga-Bots\data\settings.txt`, and they win over `Config.lua`.
 Delete that file, or use `!bots reset all`, to go back to `Config.lua`'s values.
 
+### Server equipment rules
+
+Bots choose their infantry class, weapons and fixed equipment from the server's applied equipment rules.
+Disabled weapon categories also apply to tanker and pilot inventories. A restricted slot with no legal choice is
+explicitly emptied, including melee weapons. Firestorm keeps its melee-only deployment rules.
+
+In Tonga-Pilot, save the server rules and select **Start next round** to apply them. Bots read the game's active
+rules when deploying. Saving a draft leaves the current round and living bots' equipment unchanged.
+If the runtime cannot provide the equipment rules or a safe empty slot, bots wait to deploy and report the reason.
+
 ## Known issues
 
 - On Wake Island and Iwo Jima Breakthrough, about one boat crew a round gets killed for leaving the combat area near
@@ -133,3 +143,10 @@ lists every bot decision. This is meant for developers, and the log gets very lo
 ## AI use
 
 AI was used in making Tonga-Bots. Every change is tested on a real server before it is released.
+
+## Offline equipment tests
+
+With Python 3 and the standalone Luau CLI installed, run `python Tests/run_server_rules.py <path-to-luau>`.
+Keep `luau-compile` beside `luau`. The runner compiles the plugin and tests the actual rules, loadout, infantry
+selection, native infantry deployment and vehicle crew deployment modules against a synthetic host.
+See [Server equipment rules](docs/ServerEquipmentRules.md) for the integration and timing contract.

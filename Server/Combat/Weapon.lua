@@ -182,6 +182,9 @@ function Weapon.EnsurePrimary(bot, combat, soldier, action, deltaTime, busy)
     local weapons = soldier.weaponsComponent
     local current = weapons and weapons.currentWeaponSlot
     local primary, sidearm = Weapon.SlotRounds(soldier, 0), Weapon.SlotRounds(soldier, 1)
+    if primary <= 0 and sidearm <= 0 then
+        return
+    end
     if combat.onSidearm and primary > 0 then
         combat.onSidearm = false
     elseif not combat.onSidearm and primary <= 0 and sidearm > 0 then

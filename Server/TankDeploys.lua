@@ -11,6 +11,8 @@ local Vehicles = require('Vehicles')
 local Driving = require('Movement/Driving')
 local Flying = require('Movement/Flying')
 local TankGun = require('Combat/TankGun')
+local ServerRules = require('ServerRules')
+local Loadout = require('Loadout')
 
 local TankDeploys = {}
 
@@ -304,13 +306,18 @@ local function allowed(name)
     return true
 end
 
-local function selectKit(bot, kits)
+local function selectKit(bot, kits, class)
+    local rules = ServerRules.Get()
+    if not ServerRules.KitAllowed(rules, class) then
+        return nil
+    end
     for _, name in ipairs(kits) do
         local container = ResourceManager:SearchForDataContainer(name)
         if container then
             local kit = VeniceSoldierCustomizationAsset(container)
-            if bot.player:SelectUnlockAssets(kit, {}, {}) then
-                return kit
+            local plan = Loadout.Build(kit, class, false, rules)
+            if plan and bot.player:SelectUnlockAssets(kit, {}, {}) then
+                return kit, plan
             end
         end
     end
@@ -488,7 +495,7 @@ function start(bot, kind, options, skipped)
         Log.Limited("tank deploy none", string.format("tank deploys: no spawner open to team %d for a %s - %s", team, kind, table.concat(skipped, ", ")))
         return false
     end
-    local kit = selectKit(bot, kind == "plane" and PILOT_KITS or TANKER_KITS)
+    local kit, plan = selectKit(bot, kind == "plane" and PILOT_KITS or TANKER_KITS, kind == "plane" and "Pilot" or "Tanker")
     if not kit then
         Log.Limited("tank no kit", string.format("tank deploys: no %s kit accepted for team %d", kind == "plane" and "pilot" or "tanker", team))
         return false
@@ -508,7 +515,8 @@ function start(bot, kind, options, skipped)
                 refused[key] = Clock.now + 60
             end
             local isAA = kind == "tank" and isAATankBundle(bundle)
-            bot.tankDeploy = { spawner = option.spawner, bundle = bundle, key = option.key, waited = 0.0, kind = kind, isAA = isAA }
+            bot.tankDeploy = { spawner = option.spawner, bundle = bundle, key = option.key, waited = 0.0, kind = kind, isAA = isAA,
+                loadout = plan }
             pending[bot] = kind
             if isAA then
                 pendingAA[bot] = true
@@ -586,6 +594,23 @@ function TankDeploys.Continue(bot, deltaTime)
         deploy.waited = 0.0
         return false
     end
+    -- A round can change while the vehicle bundle is loading. Recheck applied rules before creating its crew.
+    local rules = ServerRules.Get()
+    local plan = deploy.loadout
+    if not ServerRules.KitAllowed(rules, plan.class) then
+        player:CancelVehicleSpawn(deploy.spawner)
+        finish(bot)
+        return false
+    end
+    if plan.snapshot.revision ~= rules.revision then
+        plan = Loadout.Build(plan.kit, plan.class, false, rules)
+        if not plan then
+            player:CancelVehicleSpawn(deploy.spawner)
+            finish(bot)
+            return false
+        end
+        deploy.loadout = plan
+    end
     local result, unlocks = player:SpawnInVehicle(deploy.spawner, deploy.bundle, planeWeapons(deploy.bundle))
     local vehicle = result == 0 and player.vehicle
     Log.Limited("tank deploy", string.format("%s: %s on team %d after %.1f s (%d loadout unlocks) -> result %d%s", bot.name, short,
@@ -623,13 +648,13 @@ function TankDeploys.Continue(bot, deltaTime)
             near and string.format("%s %.1f m away (crew team %s)", (near.type or "?"):match("[^/]+$") or "?", nearD, tostring(near.crewTeam)) or "none",
             soldierD, within5))
     end
-    if not vehicle then
+    if not vehicle or not player.soldier then
         finish(bot)
         Stats.Add("tankDeploysFailed")
         pauseUntil[player.teamId] = Clock.now + 20
         return false
     end
-    bot.loadoutNames = nil
+    Loadout.Apply(bot, player.soldier, deploy.loadout)
     bot.shipBorneAt = nil
     bot:ResetLife()
     Vehicles.Track(vehicle)

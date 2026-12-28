@@ -19,6 +19,8 @@ local Water = require('Movement/Water')
 local Navigator = require('Movement/Navigator')
 local Flying = require('Movement/Flying')
 local Driving = require('Movement/Driving')
+local ServerRules = require('ServerRules')
+local Loadout = require('Loadout')
 
 local onLand = Water.OnLand
 
@@ -270,44 +272,6 @@ function BotSpawner.FirestormDeploymentReady()
     return firestormDeploymentReady()
 end
 
--- Firestorm has its own loadout rules. The pre-round kit contains a melee weapon and
--- empty placeholders for the firearm and gadget slots. Keeping those placeholders
--- explicit prevents the normal mode's default rifle from leaking into the hangar.
-local function firestormLoadout(kit)
-    local customization = CustomizeSoldierData()
-    customization.activeSlot = WeaponSlot.WeaponSlot_7
-    local parts = kit.WeaponTable and kit.WeaponTable.UnlockParts or {}
-    local summary, names = {}, {}
-    for index, part in ipairs(parts) do
-        local slot = index - 1
-        local melee, empty = {}, {}
-        for _, unlock in ipairs(part.SelectableUnlocks or {}) do
-            if unlock:Is("SoldierWeaponUnlockAsset") then
-                local weapon = SoldierWeaponUnlockAsset(unlock)
-                local name = tostring(weapon.Name)
-                local leaf = name:match("[^/]+$") or ""
-                if not name:find("Z_Obsolete", 1, true) and not name:find("/BF1_", 1, true) then
-                    if slot == 7 and not leaf:find("^No") then
-                        table.insert(melee, weapon)
-                    elseif slot ~= FIRESTORM_MELEE_SLOT and leaf:find("^No") then
-                        table.insert(empty, weapon)
-                    end
-                end
-            end
-        end
-        local pick = slot == 7 and (#melee > 0 and melee[math.random(#melee)] or nil)
-            or (#empty > 0 and empty[1] or nil)
-        if pick then
-            local entry = UnlockWeaponAndSlot()
-            entry.slot, entry.weapon = slot, pick
-            customization.weapons:add(entry)
-            names[slot] = tostring(pick.Name)
-            table.insert(summary, slot .. ":" .. (names[slot]:match("[^/]+$") or "?"))
-        end
-    end
-    return customization, table.concat(summary, " "), names
-end
-
 -- What a spawn spot's rays stop on (Steering's obstacle flags): the world, not soldiers.
 local OBSTACLE_FLAGS = bit32.bor(RayCastFlags.CheckDetailMesh, RayCastFlags.DontCheckWater, RayCastFlags.DontCheckRagdoll,
     RayCastFlags.DontCheckCharacter, RayCastFlags.DontCheckPhantoms)
@@ -334,6 +298,7 @@ local pointsCache, spawnersCache = {}, {}
 local basePoints, basePointCount = {}, -1 -- (noteBasePoints below)
 
 function BotSpawner.OnLevelLoaded()
+    ServerRules.Reset()
     teamSides = {}
     pointsCache, spawnersCache = {}, {}
     basePoints, basePointCount = {}, -1
@@ -397,116 +362,6 @@ local function randomLook(kit, seed)
     return visual
 end
 
-local MELEE_SLOT = 7 -- WeaponSlot_7 (melee weapon, skipped by default Config.LoadoutSlots)
-
--- A random loadout from the kit's WeaponTable: one weapon per Config.LoadoutSlots slot, skipping leftover assets
--- (Z_Obsolete, BF1_) and "No..." placeholders. Returns the CustomizeSoldierData, a "slot:name" summary and the names.
-local function randomLoadout(kit, class)
-    local customization = CustomizeSoldierData()
-    customization.activeSlot = WeaponSlot.WeaponSlot_0
-    local parts = kit.WeaponTable and kit.WeaponTable.UnlockParts or {}
-    local summary = {}
-    local names = {} -- kit slot -> the asset's name
-    for _, slot in ipairs(Config.LoadoutSlots) do
-        local part = parts[slot + 1]
-        local options = {}
-        for _, unlock in ipairs(part and part.SelectableUnlocks or {}) do
-            if unlock:Is("SoldierWeaponUnlockAsset") then
-                local weapon = SoldierWeaponUnlockAsset(unlock)
-                local name = tostring(weapon.Name)
-                if not name:find("Z_Obsolete", 1, true) and not name:find("/BF1_", 1, true)
-                    and not (name:match("[^/]+$") or ""):find("^No") then
-                    table.insert(options, weapon)
-                end
-            end
-        end
-        -- (A slot with only "No..." entries is left alone.)
-        if #options > 0 then
-            -- (Not the anti-air launcher when the kit offers another: bots need launchers against armour.)
-            if slot == 2 then
-                local notAir = {}
-                for _, weapon in ipairs(options) do
-                    if not tostring(weapon.Name):find("AntiAir", 1, true) then
-                        table.insert(notAir, weapon)
-                    end
-                end
-                if #notAir > 0 then
-                    options = notAir
-                end
-            end
-            local pick = options[math.random(#options)]
-            -- Slot 5: one assault / support deploy in three takes the AT mine, another assault one in three the lunge
-            -- mine, and two scouts in three the spawn beacon (a plain random pick gave almost no mine carriers).
-            if slot == 5 then
-                local roll = math.random(0, 2)
-                local prefer = (class == "Assault" or class == "Support") and roll == 0 and "AntiTank_Mine"
-                    or class == "Assault" and roll == 1 and "LungeMine"
-                    or class == "Recon" and roll ~= 2 and "SpawnBeacon" or nil
-                if prefer then
-                    local preferred = {}
-                    for _, weapon in ipairs(options) do
-                        if tostring(weapon.Name):find(prefer, 1, true) then
-                            table.insert(preferred, weapon)
-                        end
-                    end
-                    if #preferred > 0 then
-                        pick = preferred[math.random(#preferred)]
-                    end
-                end
-            end
-            local entry = UnlockWeaponAndSlot()
-            entry.slot = slot
-            entry.weapon = pick
-            customization.weapons:add(entry)
-            names[slot] = tostring(entry.weapon.Name)
-            table.insert(summary, slot .. ":" .. (names[slot]:match("[^/]+$") or "?"))
-        end
-    end
-    -- The kit's fixed items (parts with a single choice): the medic's syringe (without it the game refuses a medic
-    -- revive), the squad leader radio, the MCOM arming satchel. Also pick a slot 7 melee weapon when the kit exposes
-    -- selectable melee unlocks (Config.LoadoutSlots skips slot 7 by default).
-    local chosen = {}
-    for _, slot in ipairs(Config.LoadoutSlots) do
-        chosen[slot] = true
-    end
-    for index, part in ipairs(parts) do
-        local slot = index - 1
-        local unlocks = part.SelectableUnlocks or {}
-        if not chosen[slot] and #unlocks == 1 and unlocks[1]:Is("SoldierWeaponUnlockAsset") then
-            local entry = UnlockWeaponAndSlot()
-            entry.slot = slot
-            entry.weapon = SoldierWeaponUnlockAsset(unlocks[1])
-            customization.weapons:add(entry)
-            names[slot] = tostring(entry.weapon.Name)
-            table.insert(summary, slot .. ":" .. (names[slot]:match("[^/]+$") or "?"))
-        elseif not chosen[slot] and slot == MELEE_SLOT and #unlocks > 1 then
-            local meleeOptions = {}
-            for _, unlock in ipairs(unlocks) do
-                if unlock:Is("SoldierWeaponUnlockAsset") then
-                    local weapon = SoldierWeaponUnlockAsset(unlock)
-                    local rawName = weapon.Name
-                    local name = type(rawName) == "string" and rawName or ""
-                    local leaf = name:match("[^/]+$") or ""
-                    if name ~= "" and name ~= "?" and leaf ~= "" and leaf ~= "?"
-                        and not name:find("Z_Obsolete", 1, true) and not name:find("/BF1_", 1, true)
-                        and not leaf:find("^No") then
-                        table.insert(meleeOptions, weapon)
-                    end
-                end
-            end
-            if #meleeOptions > 0 then
-                local entry = UnlockWeaponAndSlot()
-                entry.slot = slot
-                entry.weapon = meleeOptions[math.random(#meleeOptions)]
-                customization.weapons:add(entry)
-                names[slot] = tostring(entry.weapon.Name)
-                table.insert(summary, slot .. ":" .. (names[slot]:match("[^/]+$") or "?"))
-            end
-        end
-    end
-    return customization, table.concat(summary, " "), names
-end
-
 -- Balanced class mix: target shares of the team's infantry, humans included.
 local CLASSES = { "Assault", "Medic", "Support", "Recon" }
 local CLASS_TARGETS = { Assault = 0.35, Medic = 0.25, Support = 0.25, Recon = 0.15 }
@@ -563,6 +418,11 @@ end
 -- Selects a kit with a random look: a variant of the class the team needs most, else any class; once a team's side is
 -- known, the other side's kits are skipped (they're refused). True when one was accepted.
 function BotSpawner.SelectKit(bot)
+    bot.pendingLoadout = nil
+    local rules = ServerRules.Get()
+    if not rules then
+        return false
+    end
     local player = bot.player
     local kits = loadedKits()
     local side = teamSides[player.teamId]
@@ -571,7 +431,8 @@ function BotSpawner.SelectKit(bot)
     local function try(class)
         local variants = {}
         for _, entry in ipairs(kits) do
-            if (not class or entry.class == class) and (not side or entry.side == side) then
+            if (not class or entry.class == class) and (not side or entry.side == side)
+                and ServerRules.KitAllowed(rules, entry.class) then
                 table.insert(variants, entry)
             end
         end
@@ -588,10 +449,12 @@ function BotSpawner.SelectKit(bot)
         end
         while #variants > 0 do
             local entry = table.remove(variants, math.random(#variants))
-            if player:SelectUnlockAssets(entry.kit, randomLook(entry.kit, bot.lookSeed), {}) then
+            local plan = Loadout.Build(entry.kit, entry.class, isFirestormMode(), rules)
+            if plan and player:SelectUnlockAssets(entry.kit, randomLook(entry.kit, bot.lookSeed), {}) then
                 teamSides[player.teamId] = entry.side
                 bot.kit = entry.kit
                 bot.kitClass = entry.class -- "Assault" / "Medic" / "Support" / "Recon"
+                bot.pendingLoadout = plan
                 return true
             end
         end
@@ -1620,14 +1483,9 @@ function BotSpawner.SpawnSteps(bot)
         end
         mark = step("spawnCreate", mark)
     end
-    local loadout, summary, names
-    if isFirestormMode() then
-        loadout, summary, names = firestormLoadout(bot.kit)
-    else
-        loadout, summary, names = randomLoadout(bot.kit, bot.kitClass)
-    end
-    bot.player.soldier:ApplyCustomization(loadout)
-    bot.loadoutNames = names
+    local plan = bot.pendingLoadout
+    Loadout.Apply(bot, bot.player.soldier, plan)
+    bot.pendingLoadout = nil
     mark = step("spawnLoadout", mark)
     bot:ResetLife()
     local pendingBoat = bot._pendingSpawnBoat
@@ -1655,7 +1513,7 @@ function BotSpawner.SpawnSteps(bot)
     end
     Stats.Add("spawnClass_team" .. bot.player.teamId .. "_" .. tostring(bot.kitClass))
     Log.Limited("spawned", string.format("%s spawned on team %d at %s [%.1f, %.1f, %.1f] as %s with [%s]", bot.name,
-        bot.player.teamId, where, at.x, at.y, at.z, tostring(bot.kit.KitId), summary))
+        bot.player.teamId, where, at.x, at.y, at.z, tostring(bot.kit.KitId), plan.summary))
     return true
 end
 

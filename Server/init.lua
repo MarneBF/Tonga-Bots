@@ -120,6 +120,7 @@ Events:Subscribe("Server:RoundOver", function()
 end)
 
 Events:Subscribe("Server:RoundReset", function()
+    require('ServerRules').Reset()
     BotManager.SetRoundOver(false)
 end)
 
