@@ -1,0 +1,67 @@
+name: Mirror to CNB
+
+on:
+  push:
+    branches:
+      - '**'
+    tags:
+      - '**'
+  delete:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cnb-mirror
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch all branches and tags
+        run: |
+          git fetch --prune origin \
+            '+refs/heads/*:refs/remotes/origin/*' \
+            '+refs/tags/*:refs/tags/*'
+
+      - name: Push mirror to CNB
+        env:
+          CNB_TOKEN: ${{ secrets.CNB }}
+          CNB_REPO: https://cnb.cool/OldCat-CN/Tonga-Bots.git
+        run: |
+          set -euo pipefail
+          if [ -z "${CNB_TOKEN:-}" ]; then
+            echo "::error::Missing CNB access token. Add it as the repository secret 'CNB'."
+            exit 1
+          fi
+
+          mirror_dir="$RUNNER_TEMP/cnb-mirror.git"
+          rm -rf "$mirror_dir"
+          git init --bare "$mirror_dir"
+
+          # Copy every branch and tag into a clean bare repository.
+          git -C "$mirror_dir" fetch "$GITHUB_WORKSPACE" \
+            '+refs/remotes/origin/*:refs/heads/*' \
+            '+refs/tags/*:refs/tags/*'
+          git -C "$mirror_dir" update-ref -d refs/heads/HEAD 2>/dev/null || true
+
+          creds_file="$RUNNER_TEMP/cnb-credentials"
+          umask 077
+          printf 'https://cnb:%s@cnb.cool\n' "$CNB_TOKEN" > "$creds_file"
+
+          # --mirror makes CNB an exact copy of GitHub, including deletions.
+          git -C "$mirror_dir" \
+            -c credential.helper="store --file=$creds_file" \
+            push --mirror "$CNB_REPO"
+          rm -f "$creds_file"
