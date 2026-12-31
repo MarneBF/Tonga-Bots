@@ -18,8 +18,24 @@ local PREFIXES = {
     { "FinalStand", "FinalStand" },
 }
 
+local tickMode = nil -- the mode while a tick runs (GameMode.BeginTick): the bots ask for it over 1000 times a tick
+local readMode
+
+-- Around a simulation tick (init.lua): the mode is read once for it.
+function GameMode.BeginTick()
+    tickMode = readMode()
+end
+
+function GameMode.EndTick()
+    tickMode = nil
+end
+
 -- "Conquest", "Breakthrough", "Rush", ... ("Unknown" before a level, "Other" for a mode not listed).
 function GameMode.Current()
+    return tickMode or readMode()
+end
+
+function readMode()
     local name = Game:GetGameMode()
     if not name or name == "" then
         return "Unknown"

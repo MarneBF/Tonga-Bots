@@ -4,6 +4,7 @@
 
 local Clock = require('../Clock')
 local Stats = require('../Stats')
+local Perf = require('../Perf')
 local Log = require('../Log')
 local Perception = require('../Combat/Perception')
 local Vehicles = require('../Vehicles')
@@ -120,7 +121,9 @@ end
 
 -- Once per simulation tick, before the bots think. alive: this tick's soldier snapshot (cheaper than asking the game).
 function Objectives.BeginTick(bots, deltaTime, alive)
+    local start = Perf.Start()
     Points.Update(deltaTime)
+    Perf.Stop("points", start)
     -- Frontlines: its objectives are read all round; the end phase is on while a team may arm one.
     if GameMode.IsFrontlines() then
         Mcoms.Update(deltaTime)
@@ -154,7 +157,9 @@ function Objectives.BeginTick(bots, deltaTime, alive)
         for _, bot in ipairs(bots) do
             tick.botsById[bot.player.id] = bot
         end
+        start = Perf.Start()
         Fortify.Update(deltaTime, alive, tick.botsById)
+        Perf.Stop("fortify", start)
     end
     local assigned, insideByTeam = { {}, {} }, {}
     for _, bot in ipairs(bots) do
@@ -173,9 +178,13 @@ function Objectives.BeginTick(bots, deltaTime, alive)
     end
     tick.assigned, tick.insideByTeam = assigned, insideByTeam
     if flagMode() then -- (the flag director: Conquest and the sector flag phases only)
+        start = Perf.Start()
         Director.Update(bots, deltaTime, alive)
+        Perf.Stop("director", start)
     end
+    start = Perf.Start()
     Reinforcements.Update(bots, deltaTime, alive)
+    Perf.Stop("reinforcements", start)
 end
 
 -- Before combat: the retreat check and the flag choice. Returns where the bot heads (Targeting hears gunfire toward it

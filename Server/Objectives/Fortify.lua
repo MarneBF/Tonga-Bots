@@ -17,6 +17,7 @@ local PROBE_FLAGS = bit32.bor(RayCastFlags.CheckDetailMesh, RayCastFlags.DontChe
     RayCastFlags.DontCheckCharacter)
 
 local REFRESH = 1.0
+local SCAN_STEP = 25          -- fortifications a tick of that walk looks at: all at once was one tick of 15 - 25 ms
 local SCAN_EVERY = 15.0       -- the walk over every fortification of the level (hundreds)
 local STATION_RANGE = 60.0    -- a station belongs to the nearest non-HQ flag within this
 local TEAM_JOBS = 3           -- stations built at once per team
@@ -55,6 +56,7 @@ local FORTIFY_MAX_DY = 5.0 -- m maximum vertical offset to assign a non-station 
 local FORTIFY_FLOOR_RANGE = 25.0 -- m: the floor rules only apply this close (further away a height gap is a slope)
 local NAV_FAIL_ABORT = 2 -- nav failures since the job started before abandoning an unreached fortify job
 
+local scanning = nil  -- the walk under way (a coroutine)
 local stations = {}   -- { entity, key (flag), category, restriction, distance }
 local wirePieces = {} -- { entity, pos } for proactive NavMesh obstacle marking while constructed
 local jobs = {}       -- player id -> { station, at, stand, gainAt, lastHealth, sides, glanceAt }
@@ -68,6 +70,7 @@ function Fortify.Reset()
     stations, wirePieces, jobs, progress, released, releasedSpots = {}, {}, {}, {}, {}, {}
     refreshTimer, scanTimer, wireMarkTimer = 0.0, 0.0, 0.0
     surveyed = false
+    scanning = nil
     Build.Reset()
 end
 
@@ -142,7 +145,12 @@ local function scan()
     local iterator = EntityManager:GetIterator("ServerReconstructionEntity")
     local entity = iterator:Next()
     local skippedSpec = {}
+    local looked = 0
     while entity do
+        looked += 1
+        if looked % SCAN_STEP == 0 then
+            coroutine.yield()
+        end
         local piece = ReconstructionEntity(entity)
         local transform = piece and piece.transform
         if transform and (piece.maxHealth or 0) > 0 and piece.data and piece.data:Is("ReconstructionEntityData") then
@@ -418,6 +426,17 @@ end
 
 -- Once a simulation tick (flag modes). botsById: player id -> Bot (only bots get jobs).
 function Fortify.Update(deltaTime, alive, botsById)
+    if scanning then
+        local ok, list = coroutine.resume(scanning)
+        if not ok or coroutine.status(scanning) == "dead" then
+            scanning = nil
+            if not ok then
+                error(list, 0)
+            end
+            stations = list
+            wireMarkTimer = 0
+        end
+    end
     refreshTimer -= deltaTime
     if refreshTimer > 0 then
         return
@@ -426,8 +445,12 @@ function Fortify.Update(deltaTime, alive, botsById)
     scanTimer -= REFRESH
     if scanTimer <= 0 or not valid(stations) then
         scanTimer = SCAN_EVERY
-        stations = scan()
-        wireMarkTimer = 0
+        for i = #stations, 1, -1 do
+            if not stations[i].entity.isValid then
+                table.remove(stations, i)
+            end
+        end
+        scanning = scanning or coroutine.create(scan)
         Stats.Add("fortifyScans")
     end
     -- Proactive barbed wire oracle: mark every currently constructed wire piece on NavMesh every 5 s (12 s TTL),

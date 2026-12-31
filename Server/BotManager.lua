@@ -982,8 +982,8 @@ function BotManager.OnEngineUpdate(deltaTime)
         end
         -- A calm bot (Bot:IsCalm) thinks every other time while it only walks its order (Config.CalmBotsHalfRate).
         if Config.CalmBotsHalfRate and thinks and soldier and not deferPostKill and bot.calm then
-            bot.calmTurn = (bot.calmTurn or 0) + 1
-            if bot.calmTurn % 2 == 1 then
+            -- (By id, not a turn of its own: half of the calm bots on each tick.)
+            if ((tickIndex + slot) // stride + bot.player.id) % 2 == 1 then
                 Stats.Add("calmThinksSkipped")
                 thinks = false
             end
