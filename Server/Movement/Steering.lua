@@ -20,6 +20,8 @@ local STUCK_PERIOD = 2.0
 local STUCK_DISTANCE = 1.0
 local TRAIL_BACKTRACK_TIME = 2.2 -- s after two stalled checks
 local LONG_BACKTRACK_TIME = 5.0 -- s after a long stall
+local WEDGED_STREAK = 9 -- stuck checks at one spot (about 20 s) before a bot is put back on its trail
+local WEDGED_PLAYER_RANGE = 40.0 -- m
 local TURN_RATE = 6.5 -- radians per second the view may turn (crisper human-like cornering)
 local TWO_PI = 2 * math.pi
 local CRUMBS = 12 -- breadcrumbs kept for backing out
@@ -337,6 +339,29 @@ local function followTrail(state, feet, point, duration)
     state.swimBacktrackUntil = swimming and Clock.now + duration or nil
 end
 
+-- Wedged where neither walking nor jumping gets it out (WEDGED_STREAK checks at one spot): put back on its own trail, as
+-- long as no player is near enough to see it. True if it was moved.
+local function freeWedged(bot, state, feet)
+    for _, player in ipairs(PlayerManager:GetPlayers()) do
+        local body = player.onlineId ~= 0 and player.soldier
+        if body and flatDistance(body.worldTransform.trans, feet) < WEDGED_PLAYER_RANGE then
+            return false
+        end
+    end
+    local soldier = bot:Soldier()
+    for k = #state.crumbs, 1, -1 do
+        local back = flatDistance(state.crumbs[k], feet)
+        if soldier and back >= 3 and back <= 16 then
+            soldier:SetPosition(state.crumbs[k] + vector.create(0, 0.2, 0))
+            Stats.Add("wedgedFreed")
+            Log.Limited("wedged", string.format("%s: wedged at [%.1f, %.1f, %.1f] - put back %.1f m on its own way", bot.name, feet.x,
+                feet.y, feet.z, back))
+            return true
+        end
+    end
+    return false
+end
+
 -- Little progress over STUCK_PERIOD while trying to move: jump a knee-high ledge or hop down a lip, else a hard sideways
 -- detour (with a jump); block the cell ahead for paths; three windows at one spot is a long stuck.
 local function checkStuck(bot, state, feet, dx, dz, distance, trustPath)
@@ -429,6 +454,11 @@ local function checkStuck(bot, state, feet, dx, dz, distance, trustPath)
             end
             if state.stuckStreak >= 3 and state.stuckStreak % 3 == 0 then
                 Stats.Add("longStucks")
+                if state.stuckStreak >= WEDGED_STREAK and not state.water.swimming and freeWedged(bot, state, feet) then
+                    state.stuckStreak, state.stuckAnchor = 0, nil
+                    state.progressMark, state.progressTimer = nil, STUCK_PERIOD
+                    return
+                end
                 -- Drop vault: next path point close and 0.6-3 m lower means the navmesh drops over what holds the bot (a
                 -- railing, a low wall) - vault straight at it for 3 s, no detour. (Not in water: swimmers climb out.)
                 local waypointDrop = state.steerGoalY and feet.y - state.steerGoalY or 0
