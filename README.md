@@ -92,6 +92,7 @@ The settings you might want to change, with `!bots set` or in `Shared\Config.lua
 | `BotsMakeRoomForHumans` | `true`: a bot leaves when a real player joins its team |
 | `RespawnDelay` | Seconds before a dead bot spawns again |
 | `GiveUpSeconds` | Seconds a downed bot waits for a revive |
+| `SearchLostEnemies` | `true`: a bot that loses sight of an enemy goes looking for it (not in Rush and other bomb modes) |
 | `NamePrefix` | Text in front of new bots' names, e.g. `!bots set NamePrefix "[BOT] "` |
 
 Settings changed in chat are saved in `plugins\Tonga-Bots\data\settings.txt`, and they win over `Config.lua`.

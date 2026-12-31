@@ -57,6 +57,9 @@ local Config = {
     -- Milliseconds of work per second the bots may use. Above it they look around and plan less often.
     BotWorkBudgetMs = 300,
 
+    -- true: a bot that loses sight of an enemy goes looking for it (not in Rush and other bomb modes).
+    SearchLostEnemies = true,
+
     -- true: bots with nothing going on think half as often. Saves time; they react a little later.
     CalmBotsHalfRate = false,
 

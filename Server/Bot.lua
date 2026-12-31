@@ -75,6 +75,7 @@ function Bot:ResetLife()
     self.reviveStandWindow = nil
     self.planeGunner = nil
     self.calm = false
+    self.search = nil
     self.wantsVehicle = math.random() < 0.35 -- (drawn once per life - Movement/Driving.lua)
     self.avoidVehicleId = nil
     self.roamGoal = nil
@@ -552,7 +553,7 @@ end
 -- carries on in between.
 function Bot:IsCalm()
     local combat, steer = self.combat, self.steer
-    return combat ~= nil and steer ~= nil and not combat.targetVisible and combat.lastSeenTimer <= 0 and combat.attackerTimer <= 0
+    return combat ~= nil and steer ~= nil and not self.search and not combat.targetVisible and combat.lastSeenTimer <= 0 and combat.attackerTimer <= 0
         and combat.suppression <= 0.1 and not (self.grenades and self.grenades.timer > 0) and not self.wireBackoff
         and not (self.supplies and self.supplies.action) and not (self.revive and self.revive.started)
         and not (self.objective and self.objective.rush and (self.objective.rush.hold or 0) > 0 and Clock.now - (self.objective.rush.holdAt or -1e9) <= 0.5)
@@ -560,6 +561,7 @@ function Bot:IsCalm()
         and not (self.antiTank and (self.antiTank.rocket or self.antiTank.lunge or self.antiTank.mine))
         and not Melee.IsLocked(self)
         and steer.windowTimer <= 0 and steer.dropVaultTimer <= 0 and (steer.vaultHoldTimer or 0) <= 0 and not steer.water.swimming and not self.passive
+        and steer.stuckStreak == 0 and steer.detourTimer <= 0 and steer.backtrackTimer <= 0
         and not self.flight and not self.player.inVehicle
         and not (self.drive and (self.drive.phase == "driving" or self.drive.phase == "riding" or self.drive.phase == "manning"))
         and not self.buildTest and not self.vehicleTestDrive

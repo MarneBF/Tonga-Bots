@@ -18,6 +18,7 @@ local Firing = require('Firing')
 local Grenades = require('Grenades')
 local AntiTank = require('AntiTank')
 local Melee = require('Melee')
+local Search = require('Search')
 local TankGun = require('TankGun')
 local Cover = require('Cover')
 local ShotTracer = require('ShotTracer')
@@ -207,7 +208,7 @@ function Combat.Reset(bot)
     combat.suppression = 0.0
     combat.attackerId, combat.attackerTimer = nil, 0.0
     combat.lastSeen, combat.lastSeenTimer = nil, 0.0
-    combat.lostTargetId, combat.lostTargetAt = nil, -1e9
+    combat.lostTargetId, combat.lostTargetAt, combat.lostPosition = nil, -1e9, nil
     combat.onSidearm = false
     combat.weaponSwitchTimer = 0.0
     combat.pitchTrim, combat.gunReading, combat.aimPoint = 0.0, nil, nil
@@ -678,6 +679,7 @@ function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, own
     end
     combat.prevLastSeenTimer = combat.lastSeenTimer
     local visible = target ~= nil and combat.targetVisible == true
+    Search.Track(combat, alive)
     checkHumanHit(bot, combat, alive, me, target, visible)
     -- An active objective interact hold (isHoldingInteract: rush.hold, i.e. arming or defusing through Rush.lua; not
     -- Outpost's outpostHold) goes on before gear, anti-tank or revives (dropping interact restarts the timer).
@@ -704,6 +706,7 @@ function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, own
         return mode, goal, sprint
     end
     if visible then
+        Search.Found(bot)
         -- Close to a downed teammate (or already reviving): finish the job even with an enemy in view.
         if owner.reviveUnderFire() then
             clearZoom(combat)
@@ -810,6 +813,13 @@ function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, own
             Stats.Add("objectiveWatchesCut")
         end
     end
+    -- After an enemy it lost, then back to the order. (Before the watch: gunfire heard keeps starting new ones.)
+    if combat.attackerTimer <= 0 then
+        local spot = Search.Update(bot, soldier, combat, me, alive, objective)
+        if spot then
+            return "navigate", spot, false
+        end
+    end
     if combat.lastSeenTimer > 0 and combat.lastSeen and watchLastSeen(bot, combat, soldier, me, alive, deltaTime) then
         return "hold"
     end
@@ -897,7 +907,7 @@ local function onDamage(soldier, info, giverInfo)
             Log.Limited("no giver hit", string.format("%s hit for %.1f with no giver at [%.0f, %.0f, %.0f]: weapon %s, damage type %s, bullet %s, explosion %s, giverInfo %s",
                 tostring(victimPlayer and victimPlayer.name), damage, at.x, at.y, at.z, tostring(weapon), tostring(giverInfo and giverInfo.damageType),
                 tostring(info.isBulletDamage), tostring(info.isExplosionDamage), giverInfo and "yes" or "nil"))
-        elseif not friendlyGiver and not getBot(giver) and giver ~= victimPlayer then
+        elseif not friendlyGiver and giver.onlineId ~= 0 and giver ~= victimPlayer then
             Stats.Add("botHitsByHuman")
             if not victim.combat.humanHit then
                 victim.combat.humanHit = { id = giver.id, name = giver.name, at = Clock.now, damage = damage }
